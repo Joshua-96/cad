@@ -5,16 +5,19 @@ Aufbau (Schnitt durch eine Leiste, von außen nach innen, z = Tiefe ab Rahmenrü
   Blende        Kiefer 10 x 40   liegt vorne flach auf der Seitenleiste und steht 20 mm nach innen über
   Dreikantleiste 19 x 19         innen unter der Blende; ihre 45°-Fläche trägt den LED-Streifen, der schräg nach
                                  hinten-innen auf die Karte leuchtet und von vorne hinter der Blende verschwindet
-  Anschlagleiste 10 x 10         innen, vor der MDF-Platte: bildet mit der Seitenleiste den Falz für die Rückwand
+  Anschlagleiste 10 x 10         innen, vor der MDF-Platte: bildet mit der Seitenleiste den Falz für die Rückwand;
+                                 liegt um MDF_T vor der Rahmenrückseite, so schließt die Platte hinten bündig ab
 Die vier Bauteile werden je Seite zu einem Profil verleimt und gemeinsam auf Gehrung gekappt.
 
 Die rechteckige MDF-Platte (Karte zentriert, umlaufender Rand) wird von hinten in den Falz gelegt und von
 gedruckten Teilen gehalten, die auf der Rückkante der Seitenleisten verschraubt sind (Senkkopf-Holzschrauben 4 mm):
-  4 Eckwinkel (verstärken auch die Gehrung), 6 Drehriegel (zum Öffnen drehen), 2 Aufhänger mit Schlüsselloch,
-  1 Kabelhalter (Zugentlastung). Kabel: Bohrung durch die MDF-Platte in der Ecke unten rechts.
+  4 Eckwinkel (verstärken auch die Gehrung), Drehriegel (zum Öffnen drehen, Anzahl aus MAX_GAP), 2 Aufhänger mit
+  Schlüsselloch, 1 Kabelhalter (Zugentlastung). Kabel: Bohrung durch die MDF-Platte in der Ecke unten rechts.
 
 Rückwand: exports/rueckwand.dxf (world_map_3mf.py) ist der Kartenumriss (McBryde-Thomas, 1200 x 482,1 mm);
-die MDF-Platte ist das umschließende Rechteck plus Rand. Die MDF-Dicke steht nirgends -> 6 mm angenommen.
+die MDF-Platte ist das umschließende Rechteck plus Rand. Sie ist 3 mm MDF/HDF und trägt nicht: das Gewicht wirkt
+beim Aufhängen in der Plattenebene, die aufgeklebten Kartenteile versteifen sie. Damit die dünne Platte rundum am
+Anschlag anliegt, sitzen die Halteteile höchstens MAX_GAP auseinander.
 """
 import math
 import os
@@ -36,7 +39,7 @@ MAP_RELIEF = 3.0 + 12.0        # BASE + RELIEF in world_map.py (gedruckt real ma
 OCEAN_T = 1.6                  # Ozeanplatten
 
 # --- Rückwand (MDF) ----------------------------------------------------------------------------
-MDF_T = 6.0                    # Annahme, nirgends angegeben
+MDF_T = 3.0                    # vom Nutzer festgelegt, MDF/HDF 3 mm, nicht tragend
 VIS_MARGIN = 15.0              # sichtbarer MDF-Rand zwischen Karte und Blenden-Innenkante (mindestens)
 AIR = 1.0                      # Luft zwischen MDF-Kante und Seitenleiste, je Seite
 ROUND_TO = 5.0                 # MDF-Zuschnitt auf 5 mm aufrunden
@@ -64,6 +67,9 @@ KEY_HEAD_D, KEY_SLOT_W = 10.0, 5.0    # Schlüsselloch: Kopfloch / Schlitz (Wand
 KEY_U = (12.0, 24.0)           # Schlitzende oben / Kopfloch (ab Außenkante der oberen Leiste)
 KEY_POCKET = 3.0               # Tasche für den Schraubenkopf auf der Rahmenseite
 HANG_X = 0.25                  # Aufhänger bei +-HANG_X * Rahmenbreite
+# Halteteile höchstens MAX_GAP auseinander (Mitte zu Mitte, Eckwinkel: Schenkelende), damit die 3-mm-Platte rundum
+# am Anschlag anliegt
+MAX_GAP = 300.0
 CABLE_D = 8.0                  # Kabelbohrung in der MDF-Platte
 CABLE_INSET = 16.0             # ... Abstand von den Innenflächen der Seitenleisten (Ecke unten rechts)
 CLIP_LEN, CLIP_CH_W, CLIP_CH_D = 30.0, 6.0, 3.0   # Kabelhalter: Länge, Kanal Breite x Tiefe
@@ -228,12 +234,30 @@ kabel, kabel_holes = kabelhalter()
 printed = []        # (Name, Teil-Typ, lokales Teil, Platzierung, Löcher lokal, Schraubenlänge)
 for n, loc, _ in CORNERS:
     printed.append((f"Eckwinkel {n}", "eckwinkel", ecke, loc, ecke_holes, SCREW_LONG))
-riegel_at = [("unten", -W_OUT * 0.25), ("unten", 0.0), ("unten", W_OUT * 0.25), ("oben", 0.0),
-             ("rechts", 0.0), ("links", 0.0)]
+HANG_AT = (-W_OUT * HANG_X, W_OUT * HANG_X)       # lokales x auf der oberen Leiste
+
+
+def riegel_positions(length, fixed):
+    """Haltepunkte einer Seite (lokales x): Schenkelenden der Eckwinkel + feste Teile; in jede Lücke > MAX_GAP
+    kommen gleichmäßig verteilt Drehriegel. Gibt (Riegel-Positionen, größter Abstand) zurück."""
+    pts = sorted([-length / 2 + LEG, length / 2 - LEG] + list(fixed))
+    out = []
+    for a, b in zip(pts, pts[1:]):
+        n = math.ceil((b - a) / MAX_GAP) - 1
+        out += [a + (b - a) * (i + 1) / (n + 1) for i in range(n)]
+    allp = sorted(pts + out)
+    return out, max(b - a for a, b in zip(allp, allp[1:]))
+
+
+# Der Kabelhalter sitzt 20 mm neben dem Eckwinkel und zählt nicht als eigener Haltepunkt (Riegel bleiben symmetrisch)
+riegel_at, riegel_gap = [], {}
+for side, length, _ in SIDES:
+    pos, riegel_gap[side] = riegel_positions(length, HANG_AT if side == "oben" else ())
+    riegel_at += [(side, s) for s in pos]
 for side, s in riegel_at:
     printed.append((f"Drehriegel {side} {s:+.0f}", "drehriegel", riegel, SIDE_LOC[side] * Pos(s, SCREW_U, 0),
                     riegel_holes, SCREW_SHORT))
-for s in (-W_OUT * HANG_X, W_OUT * HANG_X):     # obere Leiste ist um 180° gedreht: lokales x = -Welt-x
+for s in HANG_AT:     # obere Leiste ist um 180° gedreht: lokales x = -Welt-x
     printed.append((f"Aufhänger {s:+.0f}", "aufhaenger", haenger, SIDE_LOC["oben"] * Pos(s, 0, 0),
                     haenger_holes, SCREW_LONG))
 printed.append(("Kabelhalter", "kabelhalter", kabel, SIDE_LOC["unten"] * Pos(W_OUT / 2 - CLIP_POS, 0, 0),
@@ -247,6 +271,12 @@ for (a, sa), (b, sb) in [(x, y) for i, x in enumerate(wood.items()) for y in lis
 for n, obj in (("MDF", mdf), ("Karte (Relief-Hülle)", map_relief)):
     for k, s in wood.items():
         assert (obj & s).volume < 1e-3, f"{n} stößt an {k}"
+for side in walls:
+    assert abs(walls[side].bounding_box().min.Z) < 1e-6, f"Seitenleiste {side} nicht bei z=0"
+    an = wood[side, "Anschlagleiste"].bounding_box().min.Z
+    assert abs(an - MDF_T) < 1e-6, f"Anschlag {side} bei z={an:.2f}, Platte nicht bündig/anliegend"
+assert abs(mdf.bounding_box().min.Z) < 1e-6, "MDF-Rückseite nicht bündig mit der Rahmenrückseite"
+assert max(riegel_gap.values()) <= MAX_GAP, f"Haltepunkte zu weit auseinander: {riegel_gap}"
 for side, led in leds.items():
     for k, s in wood.items():
         assert (led & s).volume < 1e-3, f"LED {side} steckt in {k}"
@@ -259,6 +289,8 @@ for name, kind, part, loc, holes, slen in printed:
     for k, s in wood.items():
         assert (world & s).volume < 1e-3, f"{name} stößt an {k}"
     assert (world & mdf).volume < 1e-3, f"{name} stößt an die MDF-Platte"
+    assert abs(world.bounding_box().max.Z) < 1e-6, f"{name} liegt nicht flach auf der Rahmenrückseite"
+    assert ((Pos(0, 0, 0.5) * world) & mdf).volume > 1.0, f"{name} greift nicht über die MDF-Platte"
     for x, y in holes:
         sc = loc * Pos(x, y, -PLATE_T) * screw(slen)
         assert (sc & world).volume < 1e-3, f"Schraube in {name} klemmt im Loch"
@@ -285,8 +317,13 @@ print(f"MDF-Rückwand {MDF_W:.0f} x {MDF_H:.0f} x {MDF_T:g} mm, Rand um die Kart
       f"{(MDF_W - MAP_W) / 2:.1f} / {(MDF_H - MAP_H) / 2:.1f} mm, Kabelbohrung Ø{CABLE_D:g} unten rechts")
 print(f"Rahmen außen {W_OUT:.0f} x {H_OUT:.0f} x {DEPTH:g} mm, Lichte (Blende) {W_OUT - 2 * BL_W:.0f} x "
       f"{H_OUT - 2 * BL_W:.0f} mm, Ansichtsbreite {BL_W:g} mm")
-print(f"Tiefe: MDF 0..{MDF_T:g}, Relief bis {MDF_T + MAP_RELIEF:g}, Dreikant/LED {WALL_D - DK:g}..{WALL_D:g}, "
-      f"Blende {WALL_D:g}..{DEPTH:g}")
+print(f"Tiefe: MDF 0..{MDF_T:g} (hinten bündig), Anschlag {MDF_T:g}..{MDF_T + AN_H:g}, "
+      f"Relief bis {MDF_T + MAP_RELIEF:g}, Dreikant/LED {WALL_D - DK:g}..{WALL_D:g}, Blende {WALL_D:g}..{DEPTH:g}")
+print(f"Drehriegel (lokales x ab Leistenmitte, max. Abstand der Haltepunkte {MAX_GAP:g} mm):")
+for side in riegel_gap:
+    pos = [s for sd, s in riegel_at if sd == side]
+    print(f"  {side:6s} {len(pos)}x bei " + ", ".join(f"{s:+.0f}" for s in pos)
+          + f" -> größter Abstand {riegel_gap[side]:.0f} mm")
 print("\nZuschnittliste (Gehrung 45°, Länge außen / innen, je 2 Stück):")
 stock_need = {}
 for comp, pts in PROFILE.items():
