@@ -1,6 +1,6 @@
 ---
 name: cad-modelling
-description: Design 3D CAD parts with build123d (Python) in C:\Users\joshu\cad — show them in ocp_viewer (port 3939) that the user watches live and Claude checks via screenshots, and export STEP/STL. Use whenever the user wants to model, design, modify, or export a 3D part, enclosure, bracket, mount, case, gear, or anything for 3D printing or CNC, or says "CAD", "3D model", "STL", "STEP".
+description: Design 3D CAD parts with build123d (Python) in C:\Users\joshu\cad — show them in the local cadview viewer (python -m cadview, http://127.0.0.1:8765) that the user watches live and Claude checks via its JS API or headless screenshots, and export STEP/STL. Use whenever the user wants to model, design, modify, or export a 3D part, enclosure, bracket, mount, case, gear, or anything for 3D printing or CNC, or says "CAD", "3D model", "STL", "STEP".
 ---
 
 # CAD modelling with build123d
@@ -13,6 +13,8 @@ The user describes parts; you write build123d scripts, show them in the user's l
   ```
   cad\
     preview.py, bambu_slice.py, …    shared modules (importable from every project)
+    cadview\                         the viewer: Python API + server (python -m cadview)
+    viewer\                          its browser app (TypeScript, prebuilt into viewer\dist, see viewer\README.md)
     .venv\, .flake8
     .claude\skills\cad-modelling\     this skill (project skill): SKILL.md, bambu.md, template.py
     projects\
@@ -20,17 +22,17 @@ The user describes parts; you write build123d scripts, show them in the user's l
         <part>.py, …                  the project's scripts (several parts / steps per project are fine)
         data\                         downloaded input data (not in git) + README.md with the download sources
         templates\                    hand-made / non-reproducible inputs (e.g. Bambu project_settings.config)
-        exports\                      STEP / STL / 3MF / sliced files, intermediate results (not in git)
+        exports\                      STEP / STL / 3MF / sliced files, .tcv viewer models, intermediate results (not in git)
         renders\                      images for the user, e.g. assembly plans (not in git)
   ```
   New part → new project folder (or the existing project it belongs to). Never put scripts or exports into the root. Helpers that are useful beyond one project go into the root as a module and get a line under "Helpers" below.
 - **Git repo** (branch `main`, no remote). `.gitignore` excludes `.venv`, `exports\`, `renders\` and `data\`. Only code and inputs that can't be rebuilt are versioned. So anything a script *reads* that isn't generated or downloaded belongs in `templates\` (or next to the script), never in `exports\`. For downloads, write the source URLs into `data\README.md`. Commit at the end of a finished piece of work. Don't push unless the user asks.
 - Python: `C:\Users\joshu\cad\.venv\Scripts\python.exe` (venv on Python 3.10 — `py -3.12` is broken on this machine, don't use it)
-- Packages: pinned in `C:\Users\joshu\cad\requirements.txt`, mainly `build123d` and `ocp_viewer` (standalone OCP CAD viewer, three-cad-viewer). When you install a new package for a script, add it there with its exact version (`pip freeze`).
+- Packages: pinned in `C:\Users\joshu\cad\requirements.txt`, mainly `build123d`, plus for cadview `ocp-viewer-core`/`ocp-tessellate` (tessellation), `starlette`/`uvicorn`/`watchfiles` (server) and `playwright` (screenshots with the installed Edge). When you install a new package for a script, add it there with its exact version (`pip freeze`).
 - Shared modules are importable from any project because `.venv\Lib\site-packages\cad_shared.pth` contains `C:\Users\joshu\cad`.
 - Helpers:
-  - Parts go to the viewer with ocp_viewer's `show()`: `from ocp_viewer import show, set_port`, `set_port(3939)`, `show(part)`.
-  - `C:\Users\joshu\cad\preview.py` → `report(part)` prints validity/size/volume. `show_mesh([(name, v, f, "#rrggbb"[, alpha]), …], name=…, smooth=True)` shows big numpy meshes (terrain, scans) directly, one tree entry per item (= per colour). `smooth=True` computes smooth normals; walls and base stay sharp.
+  - Parts go to the viewer with `from cadview import show`, `show(part)`. Same arguments as ocp_viewer's show (`names=`, `colors=`, `alphas=`, viewer options like `ortho=`, `transparent=`, `explode=`) plus `name=` (model name, default: script name). It tessellates and writes `projects\<project>\exports\<name>.tcv` for the calling script's project (scripts outside `projects\` go to `scratch`), then prints the model URL. It only writes a file, so it also works while the server is down.
+  - `C:\Users\joshu\cad\preview.py` → `report(part)` prints validity/size/volume. `show_mesh([(name, v, f, "#rrggbb"[, alpha]), …], name=…, smooth=True)` (also in cadview) shows big numpy meshes (terrain, scans) directly, one tree entry per item (= per colour), no B-rep edges. `smooth=True` computes smooth normals; walls and base stay sharp. 1.5 M triangles load in about half a second.
   - `C:\Users\joshu\cad\bambu_slice.py` slices for the Bambu printer (see below).
 - Scripts build paths from their own location (`os.path.dirname(os.path.abspath(__file__))` + `exports` / `data`), never relative to the current directory. That way they run from anywhere. To use another project's output, reference it explicitly, e.g. `..\fugenduese\exports\fugenduese.step`.
 
@@ -40,37 +42,31 @@ If the folder or venv is missing, recreate it:
 C:\Users\joshu\cad\.venv\Scripts\python.exe -m pip install -r C:\Users\joshu\cad\requirements.txt
 Set-Content C:\Users\joshu\cad\.venv\Lib\site-packages\cad_shared.pth 'C:\Users\joshu\cad'
 ```
+The viewer app is prebuilt in `viewer\dist` (in git); Node is only needed to change it (see `viewer\README.md`).
 
 ## Workflow
 
 1. **Ensure the viewer is running.**
-   - Check `Get-NetTCPConnection -LocalPort 3939 -State Listen`. If nothing listens, start it in a Terminal panel tab (`run_in_terminal`, title "ocp viewer"): `.\.venv\Scripts\python.exe -m ocp_viewer --port 3939 --control orbit --up Z --grid_xy --axes0`. It keeps running after your turn.
-   - **Not with `preview_start`:** its readiness probe sends HEAD, which ocp_viewer's websocket server rejects, so the server never counts as ready and gets killed after a few minutes.
-   - Tell the user to open http://127.0.0.1:3939/viewer in their own browser. Every `show()` from any script replaces what is shown there.
-   - `show()` only reaches pages that are **already connected**. If nothing is shown, open/refresh the page and run the script again.
-   - To keep the viewer running without this session, the user can run the same command in their own terminal.
+   - Check `Get-NetTCPConnection -LocalPort 8765 -State Listen`. If nothing listens, start it with `preview_start` (config "viewer" in `.claude\launch.json`) or in a Terminal panel tab (`run_in_terminal`, title "cadview"): `.\.venv\Scripts\python.exe -m cadview`. To keep it running without this session, the user runs the same command in their own terminal.
+   - Tell the user to open http://127.0.0.1:8765 in their own browser; any number of tabs work. A tab without `?model=` **follows the newest model** (switches to whatever script wrote last). `?model=<project>/<part>` or a click in the list pins one model, which still reloads when its file changes. The camera stays put when the same model reloads.
+   - Models are files, so nothing is lost on reload or server restart; the list on the left shows every model of every project.
 2. **Clarify only what you can't default.** Key dimensions, purpose (3D print vs. CNC), mating parts/hardware (e.g. M3 screws, a specific PCB). Pick sensible defaults for the rest and state them.
 3. **Write the script** as `C:\Users\joshu\cad\projects\<project>\<part_name>.py` from `template.py` in this skill folder. All dimensions as named parameters at the top, in mm. Import every build123d name explicitly (no `import *`) — the user lints with flake8 (max-line-length 120, config `C:\Users\joshu\cad\.flake8`); run `.\.venv\Scripts\python.exe -m flake8 .` before reporting.
-4. **Run it** from `C:\Users\joshu\cad`: `.\.venv\Scripts\python.exe projects\<project>\<part_name>.py`. The script sends the part to the viewer with `show()`, prints `report`, and exports STEP + STL to `projects\<project>\exports\`.
+4. **Run it** from `C:\Users\joshu\cad`: `.\.venv\Scripts\python.exe projects\<project>\<part_name>.py`. The script writes the part for the viewer with `show()` (open tabs update by themselves), prints `report`, and exports STEP + STL to `projects\<project>\exports\`.
 5. **Verify — always, after every change:**
    - Read `report` output: `valid=True`, expected solid count (usually 1), bounding size matches intent.
-   - **Look at it yourself.** Keep a viewer page open in the browser pane (http://localhost:3939/viewer) so `show()` has a receiver. Then, in a one-off script, show the part with an explicit camera and save a screenshot, and Read the PNG (write it to the scratchpad):
-     ```python
-     from ocp_viewer import show, save_screenshot, set_port, Camera
-     set_port(3939)
-     show(part, reset_camera=Camera.RESET)                                            # iso
-     save_screenshot(r"<scratchpad>\iso.png")
-     show(part, reset_camera=Camera.RESET, position=(0, -200, 0), target=(0, 0, 0), ortho=True)   # front
-     ```
-     (`time.sleep(1)` between show and screenshot for big parts.) Get a part via `runpy.run_path("projects/<p>/<part>.py")["part"]`. Check at least iso plus the view that shows the critical feature: holes present and through, fillets where intended, nothing missing/floating/inverted. A screenshot of the browser pane works as well.
-   - Sections: cut in code and show the half, e.g. `show(part.part & Box(500, 500, 500, align=(Align.CENTER, Align.MIN, Align.CENTER)))`. The `clip_*` arguments of `show()` did not cut reliably; the user has the Clip tab in the viewer.
+   - **Look at it yourself** (server must run), then Read the PNGs:
+     - Headless: `.\.venv\Scripts\python.exe -m cadview.shot <project>/<part> --view iso --view front --out <scratchpad>\p.png` writes `p_iso.png`, `p_front.png` (without `--out`: `projects\<p>\renders\<part>_<view>.png`). `--clip "0,1,0,0"` cuts with a plane (keeps points with n·p + value ≥ 0; cut faces get caps), `--ortho 0|1`, `--explode`. It prints part count, triangles and bbox.
+     - Browser pane: open `http://127.0.0.1:8765/?model=<project>/<part>&ui=0` (optional `&view=front&ortho=1`) and drive `window.cad` via JavaScript: `await cad.ready()` (waits for load + first frame; returns id, bbox, parts with triangle/face/edge counts, error), `cad.view("top")`, `cad.camera({position, target, zoom})`, `cad.ortho(true)`, `cad.clip({index: 0, normal: [0, 1, 0], value: 0, caps: true})` / `cad.clip(null)`, `cad.explode(true)`, `cad.visibility("Brett", false)`, `cad.transparent(true)`, `cad.props("/Group/Halter/faces/faces_3")` (geom type, area, …; `…/edges/edges_0`: length; `/Group/Halter`: volume), `cad.distance(id1, id2)`, `await cad.screenshot()` (PNG data URL), `cad.list()`, `cad.open(id)`. `window.tcv` is the raw three-cad-viewer. Measurements are mesh-based: exact for planes/lines, approximate for curved faces.
+     - Check at least iso plus the view that shows the critical feature: holes present and through, fillets where intended, nothing missing/floating/inverted. Use a clip plane for internal features (bores, wall thickness).
    - For specific features you can't confirm visually, measure in code (positions of holes, wall thickness, distances) rather than guessing.
    - Fix problems before reporting to the user. Never claim a feature exists that you haven't verified.
 6. **Report briefly**: what changed, key dimensions, anything you couldn't verify. Then iterate on feedback by editing parameters/features in place.
 
-How the user drives ocp_viewer:
+How the user drives the viewer:
+- Sidebar: all models grouped by project with search, "Neuestem Modell folgen" toggle, model info, "PNG speichern"; ☰ collapses it.
 - Left drag orbits (orbit mode, Z stays up), right drag pans in the screen plane, wheel zooms.
-- Toolbar: view buttons (iso/front/top/…), ortho/perspective, transparency, black edges, explode, measure tools, grid. The tree on the left shows/hides parts. The Clip tab has three section planes.
+- Toolbar: view buttons (iso/front/top/…), ortho/perspective, transparency, black edges, explode, measure tools (distance, angle, properties), grid. The tree tab shows/hides parts, faces and edges; the Clip tab has three section planes with caps; Zebra and Studio tabs for surfaces and nicer rendering.
 
 For a photoreal image (e.g. how a print looks on the wall), Blender 5.2 is installed. Run it headless with `blender --background --python script.py`. EEVEE renders black there, so use Cycles on the CPU, and turn denoising off for big scenes. Only reach for it when the user asks for that kind of image.
 

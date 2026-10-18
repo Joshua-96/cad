@@ -93,7 +93,7 @@ with settings already applied, or needs more than one colour.
 - Prime tower: put it on a free spot with `wipe_tower_x/y`, which are lists with one entry per plate. Compute
   the spot from the real footprints (P2S bed 256 mm, keep clear of the front-left exclusion zone).
 
-## Previewing multicolour parts (ocp_viewer)
+## Previewing multicolour parts (cadview)
 
 - The slicer does the colouring, so the preview has to reproduce it: split the faces into one mesh per slot
   colour and pass them to `preview.show_mesh([(name, v, f, colour), …])`. See
@@ -102,4 +102,4 @@ with settings already applied, or needs more than one colour.
 - Show colour from slicer-only modifiers as decals: their top surface, lifted 0.1 mm or more above the part.
   Otherwise they disappear into rough surfaces.
 - For terrain, call `show_mesh(..., smooth=True)`. Without smooth normals the mountains look like shards.
-- The whole map, 1.5 M triangles in 6 parts, takes about 6 s from script start to display.
+- The whole map, 1.5 M triangles in 6 parts, takes about 3 s from script start to display (0.5 s of that in the viewer).
