@@ -2,7 +2,6 @@
 import os
 
 from build123d import Box, BuildPart, export_step, export_stl  # explicit imports (flake8), extend as needed
-from ocp_viewer import show, set_port
 
 from preview import preview, report
 
@@ -19,8 +18,6 @@ with BuildPart() as part:
     Box(length, width, height)
 
 # --- Output -------------------------------------------------------------
-set_port(3939)
-show(part)
 report(part)
 preview(part, NAME)
 os.makedirs(EXPORTS, exist_ok=True)

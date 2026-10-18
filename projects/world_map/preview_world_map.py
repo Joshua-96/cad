@@ -43,7 +43,7 @@ def main():
             decal_f.append(data[f"{key}_df"] + n)
             n += len(decal_v[-1])
     items.append(("Linien und Schrift", (np.vstack(decal_v), np.vstack(decal_f)), BLACK))
-    preview(items, "world_map", out_dir=OUT)
+    preview(items, "world_map", out_dir=OUT, smooth=True)
 
 
 if __name__ == "__main__":

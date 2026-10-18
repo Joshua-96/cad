@@ -4,23 +4,97 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>CAD Viewer</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M16 3 28 9.5v13L16 29 4 22.5v-13z' fill='%232f6fed'/%3E%3Cpath d='M16 3 28 9.5 16 16 4 9.5z' fill='%236d9bff'/%3E%3C/svg%3E">
 <style>
-  :root { --bg: #f3f4f6; --panel: rgba(255,255,255,.92); --text: #1f2933; --muted: #6b7280; --line: #d1d5db; --accent: #2563eb; }
-  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13px/1.4 system-ui, sans-serif; overflow: hidden; }
-  canvas { display: block; }
-  #bar { position: fixed; top: 8px; left: 8px; right: 8px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
-         background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
-  #bar b { margin-right: 4px; }
-  #info { color: var(--muted); margin-right: auto; }
-  button, select { font: inherit; border: 1px solid var(--line); background: #fff; border-radius: 6px; padding: 3px 8px; cursor: pointer; }
-  button.on { border-color: var(--accent); color: var(--accent); }
-  input[type=range] { width: 160px; }
-  #parts { position: fixed; top: 96px; left: 8px; max-height: calc(100% - 76px); overflow: auto; background: var(--panel);
-           border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; min-width: 160px; }
-  #parts label { display: block; white-space: nowrap; }
-  #parts.hidden { display: none; }
-  .vlabel { position: fixed; color: var(--muted); font-size: 12px; pointer-events: none; }
-  #msg { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); pointer-events: none; }
+  :root {
+    --bg: #eef0f4; --bg2: #d9dee6; --panel: #ffffff; --panel2: #f4f5f8; --text: #1c2330; --muted: #6b7382;
+    --line: #e2e5eb; --accent: #2f6fed; --soft: rgba(47, 111, 237, .11);
+    --shadow: 0 1px 2px rgba(16, 24, 40, .06), 0 6px 16px rgba(16, 24, 40, .07);
+    --grid1: #aab2bf; --grid2: #cfd5de;
+  }
+  [data-theme=dark] {
+    --bg: #262a32; --bg2: #14161b; --panel: #1f232a; --panel2: #282d36; --text: #e7e9ee; --muted: #949cab;
+    --line: #353b46; --accent: #6d9bff; --soft: rgba(109, 155, 255, .15);
+    --shadow: 0 1px 2px rgba(0, 0, 0, .35), 0 6px 18px rgba(0, 0, 0, .3);
+    --grid1: #5a6270; --grid2: #383e49;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body { display: grid; grid-template: "bar bar" auto "side view" 1fr / auto 1fr; background: var(--bg); color: var(--text);
+         font: 13px/1.35 "Segoe UI", system-ui, -apple-system, sans-serif; overflow: hidden; }
+  button, select, input { font: inherit; color: inherit; }
+
+  #bar { grid-area: bar; position: relative; z-index: 3; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+         padding: 7px 10px; background: var(--panel); border-bottom: 1px solid var(--line); box-shadow: var(--shadow); }
+  .title { display: flex; flex-direction: column; min-width: 150px; margin-right: auto; padding-left: 2px; }
+  .title b { font-size: 14px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 360px; }
+  .title span { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .group { display: flex; align-items: center; gap: 2px; padding: 2px; background: var(--panel2); border: 1px solid var(--line); border-radius: 9px; }
+  .group button { border: 0; background: transparent; padding: 4px 9px; border-radius: 7px; cursor: pointer; white-space: nowrap; }
+  .group button:hover { background: var(--soft); }
+  .group button.on { background: var(--panel); color: var(--accent); font-weight: 600; box-shadow: 0 1px 3px rgba(0, 0, 0, .14); }
+  .group .lbl { color: var(--muted); padding: 0 4px 0 7px; font-size: 12px; }
+  .group select { border: 0; background: transparent; padding: 3px 4px; border-radius: 7px; cursor: pointer; }
+  .group select option { background: var(--panel); }
+  .group input[type=range] { width: 100px; accent-color: var(--accent); margin: 0 6px; }
+  .group input[type=range]:disabled { opacity: .35; }
+  #sideBtn { font-size: 15px; line-height: 1; padding: 5px 8px; }
+  #progress { position: absolute; left: 0; bottom: -1px; height: 2px; width: 0; background: var(--accent); transition: width .15s; }
+
+  #side { grid-area: side; width: 260px; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--line);
+          overflow: hidden; }
+  body.noside #side { display: none; }
+  .sec { display: flex; flex-direction: column; min-height: 0; }
+  .sec + .sec { border-top: 1px solid var(--line); }
+  #modelsSec { flex: 1 1 55%; } #partsSec { flex: 1 1 45%; }
+  .sec h3 { margin: 0; padding: 11px 12px 6px; display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 650;
+            letter-spacing: .06em; text-transform: uppercase; color: var(--muted); }
+  .sec h3 .cnt { background: var(--panel2); border: 1px solid var(--line); border-radius: 9px; padding: 0 6px; font-weight: 600; letter-spacing: 0; }
+  .sec h3 .sp { flex: 1; }
+  .list { overflow: auto; padding-bottom: 6px; }
+  .search { margin: 0 12px 6px; padding: 5px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--panel2); outline: none; }
+  .search:focus { border-color: var(--accent); }
+  .switch { display: flex; align-items: center; gap: 6px; cursor: pointer; text-transform: none; letter-spacing: 0; font-weight: 500; font-size: 12px; }
+  .switch i { width: 26px; height: 15px; border-radius: 8px; background: var(--line); position: relative; transition: background .15s; }
+  .switch i::after { content: ""; position: absolute; top: 2px; left: 2px; width: 11px; height: 11px; border-radius: 50%; background: #fff;
+                     transition: left .15s; box-shadow: 0 1px 2px rgba(0, 0, 0, .3); }
+  .switch.on i { background: var(--accent); } .switch.on i::after { left: 13px; }
+  .proj { padding: 8px 12px 3px; font-size: 11px; font-weight: 650; color: var(--muted); }
+  .row { display: flex; align-items: center; gap: 8px; padding: 4px 12px 4px 10px; border-left: 2px solid transparent; cursor: pointer; }
+  .row:hover, .row.hl { background: var(--soft); }
+  .row.active { border-left-color: var(--accent); background: var(--soft); }
+  .row.active .n { color: var(--accent); font-weight: 600; }
+  .row .n { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .row .m { color: var(--muted); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .row input { margin: 0; accent-color: var(--accent); cursor: pointer; }
+  .row.off .n, .row.off .sw { opacity: .4; }
+  .sw { flex: none; width: 12px; height: 12px; border-radius: 3px; box-shadow: inset 0 0 0 1px rgba(0, 0, 0, .18); }
+  .empty { padding: 6px 12px; color: var(--muted); }
+
+  #view { grid-area: view; position: relative; overflow: hidden; background: radial-gradient(ellipse at 50% 30%, var(--bg) 0%, var(--bg2) 120%); }
+  #view canvas { position: absolute; inset: 0; outline: none; }
+  #overlay { position: absolute; inset: 0; pointer-events: none; }
+  .vlabel { position: absolute; padding: 1px 7px; font-size: 12px; color: var(--muted); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; }
+  .vline { position: absolute; background: var(--line); }
+  .mlabel { position: absolute; transform: translate(-50%, -140%); padding: 2px 8px; border-radius: 6px; background: var(--text); color: var(--panel);
+            font-size: 12px; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  #tip { position: absolute; display: none; pointer-events: none; padding: 3px 8px; font-size: 12px; white-space: nowrap; background: var(--panel);
+         border: 1px solid var(--line); border-radius: 6px; box-shadow: var(--shadow); font-variant-numeric: tabular-nums; }
+  #pivot { position: absolute; display: none; width: 10px; height: 10px; margin: -5px; border-radius: 50%; pointer-events: none;
+           background: var(--accent); box-shadow: 0 0 0 4px var(--soft), 0 0 0 1px #fff; }
+  #hud { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); display: none; padding: 7px 14px; border-radius: 10px;
+         background: var(--panel); border: 1px solid var(--line); box-shadow: var(--shadow); white-space: nowrap; font-variant-numeric: tabular-nums; }
+  #hud b { color: var(--accent); font-size: 14px; } #hud span { color: var(--muted); margin-left: 10px; }
+  #msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 20px;
+         color: var(--muted); font-size: 14px; pointer-events: none; }
+  #drop { position: absolute; inset: 10px; display: none; border: 2px dashed var(--accent); border-radius: 14px; background: var(--soft);
+          align-items: center; justify-content: center; font-size: 15px; color: var(--accent); pointer-events: none; }
+  #help { position: fixed; inset: 0; z-index: 10; display: none; align-items: center; justify-content: center; background: rgba(10, 14, 20, .35); }
+  #help > div { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); padding: 18px 22px;
+                display: grid; grid-template-columns: auto auto; gap: 5px 18px; max-width: 560px; }
+  #help h4 { grid-column: 1 / -1; margin: 6px 0 2px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  kbd { display: inline-block; min-width: 20px; padding: 1px 6px; text-align: center; font: 600 11px/1.5 ui-monospace, Consolas, monospace;
+        background: var(--panel2); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5px; }
 </style>
 <script type="importmap">
 { "imports": {
@@ -31,54 +105,123 @@
 </head>
 <body>
 <div id="bar">
-  <b id="name">CAD Viewer</b><span id="info"></span>
-  <button data-view="iso">Iso</button><button data-view="front">Vorne</button><button data-view="top">Oben</button>
-  <button data-view="right">Rechts</button><button data-view="grid">2×2</button>
-  <button id="edges">Kanten</button>
-  <select id="clipAxis"><option value="">Schnitt aus</option><option>x</option><option>y</option><option>z</option></select>
-  <input id="clipPos" type="range" min="0" max="1" step="0.001" value="0.5">
-  <button id="partsBtn">Teile</button>
+  <div class="group"><button id="sideBtn" title="Seitenleiste (B)">☰</button></div>
+  <div class="title"><b id="name">CAD Viewer</b><span id="info">–</span></div>
+  <div class="group" id="views">
+    <button data-view="iso" title="Iso (1)">Iso</button><button data-view="front" title="Vorne, von −Y (2)">Vorne</button>
+    <button data-view="top" title="Oben, von +Z (3)">Oben</button><button data-view="right" title="Rechts, von +X (4)">Rechts</button>
+    <button data-view="grid" title="Vier Ansichten (5)">2×2</button><button id="fitBtn" title="Einpassen (F)">⤢</button>
+  </div>
+  <div class="group">
+    <button data-opt="edges" title="Kanten (E)">Kanten</button><button data-opt="smooth" title="Glatt schattieren, z. B. Gebirge (S)">Glatt</button>
+    <button data-opt="xray" title="Röntgen (X)">Röntgen</button><button data-opt="wire" title="Drahtgitter (W)">Draht</button>
+    <button data-opt="grid" title="Bodenraster (G)">Raster</button><button data-opt="ortho" title="Orthografisch statt perspektivisch (O)">Ortho</button>
+  </div>
+  <div class="group">
+    <button data-opt="measure" title="Messen: zwei Punkte anklicken (M)">Messen</button>
+    <select id="clipAxis" title="Schnitt (C)"><option value="">Schnitt aus</option><option value="x">Schnitt X</option>
+      <option value="y">Schnitt Y</option><option value="z">Schnitt Z</option></select>
+    <input id="clipPos" type="range" min="0" max="1" step="0.001" value="0.5" title="Schnittlage">
+    <button id="clipFlip" title="Andere Seite zeigen (Shift+C)">⇄</button>
+  </div>
+  <div class="group" id="explodeGroup" title="Explosionsansicht">
+    <span class="lbl">Explosion</span><input id="explode" type="range" min="0" max="1" step="0.01" value="0">
+  </div>
+  <div class="group">
+    <button id="shotBtn" title="Screenshot als PNG (P)">PNG</button><button id="themeBtn" title="Hell / Dunkel (T)">◐</button>
+    <button id="helpBtn" title="Bedienung (?)">?</button>
+  </div>
+  <div id="progress"></div>
 </div>
-<div id="parts" class="hidden"></div>
-<div id="msg">Lade …</div>
+<aside id="side">
+  <div class="sec" id="modelsSec">
+    <h3>Modelle <span class="cnt" id="modelCount">0</span><span class="sp"></span>
+      <span class="switch" id="followBtn" title="Immer das zuletzt geschriebene Modell zeigen (L)"><i></i>Neuestes</span></h3>
+    <input class="search" id="search" type="search" placeholder="Suchen …">
+    <div class="list" id="modelList"></div>
+  </div>
+  <div class="sec" id="partsSec">
+    <h3>Teile <span class="cnt" id="partCount">0</span><span class="sp"></span>
+      <span class="switch on" id="allParts" title="Alle ein / aus"><i></i>alle</span></h3>
+    <div class="list" id="partList"></div>
+  </div>
+</aside>
+<main id="view">
+  <div id="overlay"></div><div id="pivot"></div><div id="tip"></div><div id="hud"></div>
+  <div id="msg">Lade …</div><div id="drop">GLB hier ablegen</div>
+</main>
+<div id="help"><div>
+  <h4>Maus</h4>
+  <span>Linke Taste ziehen</span><span>Drehen um den Punkt unter der Maus (Z bleibt oben)</span>
+  <span>Rechte / mittlere Taste, Shift + links</span><span>Verschieben</span>
+  <span>Mausrad</span><span>Zoomen zum Mauszeiger</span>
+  <span>Doppelklick</span><span>Teil isolieren · ins Leere: alle zeigen</span>
+  <h4>Tasten</h4>
+  <span><kbd>1</kbd>–<kbd>5</kbd> <kbd>F</kbd></span><span>Iso, Vorne, Oben, Rechts, 2×2 · Einpassen</span>
+  <span><kbd>E</kbd> <kbd>S</kbd> <kbd>X</kbd> <kbd>W</kbd></span><span>Kanten, Glatt, Röntgen, Draht</span>
+  <span><kbd>G</kbd> <kbd>O</kbd></span><span>Bodenraster, Ortho / Perspektive</span>
+  <span><kbd>M</kbd> <kbd>C</kbd> <kbd>Shift</kbd>+<kbd>C</kbd></span><span>Messen, Schnitt X / Y / Z / aus, Seite tauschen</span>
+  <span><kbd>P</kbd> <kbd>T</kbd> <kbd>B</kbd> <kbd>L</kbd></span><span>Screenshot, Hell / Dunkel, Seitenleiste, Neuestes folgen</span>
+  <span><kbd>Esc</kbd></span><span>Messung löschen, alle Teile zeigen</span>
+</div></div>
 <script type="module">
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 
+const $ = (s) => document.querySelector(s);
 const params = new URLSearchParams(location.search);
-const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+const store = {
+  get: (k) => { try { return localStorage.getItem("cadviewer." + k); } catch { return null; } },
+  set: (k, v) => { try { localStorage.setItem("cadviewer." + k, v); } catch { /* private mode */ } },
+};
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const mm = (x) => Math.abs(x) >= 100 ? x.toFixed(1) : x.toFixed(2);
+const ACCENT = new THREE.Color(0x2f6fed);
+const Z = new THREE.Vector3(0, 0, 1);
+
+// ---------------------------------------------------------------- scene
+THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
+const view = $("#view"), overlay = $("#overlay");
+const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
 renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setClearColor(0x000000, 0);
 renderer.localClippingEnabled = true;
 renderer.setScissorTest(true);
-document.body.appendChild(renderer.domElement);
+view.prepend(renderer.domElement);
+const canvas = renderer.domElement;
 
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0xf3f4f6);
-scene.add(new THREE.HemisphereLight(0xffffff, 0x8a8f99, 1.6));
-const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x7d8594, 1.5));
+const sun = new THREE.DirectionalLight(0xffffff, 2.1);
 scene.add(sun, sun.target);
-const model = new THREE.Group();
-scene.add(model);
+const model = new THREE.Group(), helpers = new THREE.Group();
+scene.add(model, helpers);
 
-THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
 const persp = new THREE.PerspectiveCamera(35, 1, 0.1, 1e6);
-const ortho = { front: new THREE.OrthographicCamera(), top: new THREE.OrthographicCamera(), right: new THREE.OrthographicCamera() };
-const controls = new OrbitControls(persp, renderer.domElement);
-controls.enableDamping = false;
+const orthoMain = new THREE.OrthographicCamera();
+orthoMain.userData.h = 100;
+const fixed = { front: new THREE.OrthographicCamera(), top: new THREE.OrthographicCamera(), right: new THREE.OrthographicCamera() };
+const controls = new OrbitControls(persp, canvas);
+// pan parallel to the XY plane (not the screen plane): "forward" slides the map, it doesn't lift it
+Object.assign(controls, { enableRotate: false, enableDamping: false, zoomToCursor: true, screenSpacePanning: false });
+controls.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.PAN };   // left = own orbit, shift+left = pan
 controls.addEventListener("change", draw);
 
-const clipPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
-let box = new THREE.Box3(), size = new THREE.Vector3(), center = new THREE.Vector3();
-let mode = "iso", edgesOn = null, clipAxis = "", clipT = 0.5, parts = [];
+const clipPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 1e9);
+const box = new THREE.Box3(), size = new THREE.Vector3(), center = new THREE.Vector3();
+let diag = 1, parts = [], totalTris = 0, gridMode = false, viewName = "iso", lastViews = [];
+let clipAxis = "", clipT = 0.5, clipFlip = false, explodeT = 0, isolated = null, hovered = null, gridStep = 0;
+const opt = { edges: null, smooth: null, xray: false, wire: false, grid: store.get("grid") !== "0", ortho: false, measure: false };
+let orthoPref = false;
 
+// ---------------------------------------------------------------- materials, model
 function material(src, hasColours) {
   const m = new THREE.MeshStandardMaterial({
-    color: src.color, vertexColors: hasColours, roughness: 0.75, metalness: 0,
-    flatShading: true, side: THREE.DoubleSide, transparent: src.opacity < 1, opacity: src.opacity,
-    depthWrite: src.opacity >= 1, clippingPlanes: [clipPlane], clipShadows: true,
+    color: src.color, vertexColors: hasColours, roughness: 0.72, metalness: 0, flatShading: true, side: THREE.DoubleSide,
+    clippingPlanes: [clipPlane], emissive: 0x000000,
   });
-  // back faces visible through a section: tint red so the cut surface stands out
+  // back faces show through a section: tint them red so the cut surface stands out
   m.onBeforeCompile = (sh) => {
     sh.fragmentShader = sh.fragmentShader.replace("#include <color_fragment>",
       "#include <color_fragment>\nif (!gl_FrontFacing) diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.85, 0.2, 0.2), 0.65);");
@@ -86,187 +229,671 @@ function material(src, hasColours) {
   return m;
 }
 
-function setModel(gltf, label, keepView = false) {
+function setModel(gltf, name, keepView = false, sub = "") {
+  for (const p of parts) { p.geometry.dispose(); p.material.dispose(); p.userData.edges?.geometry.dispose(); }
   model.clear();
-  parts = [];
-  let tris = 0;
+  parts = []; hovered = null; isolated = null; totalTris = 0;
+  let fileNormals = false;
+  gltf.scene.updateMatrixWorld(true);
   gltf.scene.traverse((o) => {
     if (!o.isMesh) return;
     const g = o.geometry;
+    if (!o.matrixWorld.equals(new THREE.Matrix4())) g.applyMatrix4(o.matrixWorld);
     const n = (g.index ? g.index.count : g.attributes.position.count) / 3;
-    tris += n;
     const mesh = new THREE.Mesh(g, material(o.material, !!g.attributes.color));
-    mesh.name = o.material.name || o.name || `Teil ${parts.length + 1}`;   // node names get sanitised
-    mesh.userData.tris = n;
-    mesh.applyMatrix4(o.matrixWorld);
+    mesh.name = o.material.name || o.name || `Teil ${parts.length + 1}`;   // node names get sanitised by GLTFLoader
+    g.computeBoundingBox();
+    mesh.userData = { tris: n, opacity: o.material.opacity, center: g.boundingBox.getCenter(new THREE.Vector3()) };
+    fileNormals ||= !!g.attributes.normal;
+    totalTris += n;
     model.add(mesh);
     parts.push(mesh);
   });
   box.setFromObject(model);
+  if (box.isEmpty()) box.set(new THREE.Vector3(-1, -1, -1), new THREE.Vector3(1, 1, 1));
   box.getSize(size); box.getCenter(center);
-  if (edgesOn === null) edgesOn = params.get("edges") ? params.get("edges") === "1" : tris < 300000;
-  buildEdges();
-  document.getElementById("name").textContent = label;
-  document.getElementById("info").textContent =
-    `${size.x.toFixed(1)} × ${size.y.toFixed(1)} × ${size.z.toFixed(1)} mm · ${parts.length} Teile · ${Math.round(tris).toLocaleString("de")} Dreiecke`;
-  const list = document.getElementById("parts");
-  list.innerHTML = '<label><input type="checkbox" checked id="allParts"> <i>alle</i></label>' +
-    parts.map((p, i) => `<label><input type="checkbox" checked data-i="${i}"> ${p.name}</label>`).join("");
-  list.querySelectorAll("input[data-i]").forEach((cb) => cb.onchange = () => { parts[cb.dataset.i].visible = cb.checked; draw(); });
-  document.getElementById("allParts").onchange = (e) => {
-    parts.forEach((p) => p.visible = e.target.checked);
-    list.querySelectorAll("input[data-i]").forEach((cb) => cb.checked = e.target.checked); draw();
-  };
-  document.getElementById("msg").textContent = "";
-  if (keepView) draw(); else setView(params.get("view") || "iso");
+  diag = size.length() || 1;
+  if (!keepView || opt.edges === null) opt.edges = params.has("edges") ? params.get("edges") === "1" : totalTris < 300000;
+  if (!keepView || opt.smooth === null) opt.smooth = params.has("smooth") ? params.get("smooth") === "1" : fileNormals;
+  if (!keepView) { explodeT = 0; $("#explode").value = 0; }
+  $("#explodeGroup").style.display = parts.length > 1 ? "" : "none";
+  applyMaterials(); buildEdges(); buildGrid(); applyExplode();
+  $("#name").textContent = name;
+  document.title = `${name} · CAD Viewer`;
+  modelSub = sub;
+  updateInfo();
+  renderParts();
+  renderModels(true);
+  $("#msg").textContent = "";
   setClip(clipAxis, clipT);
+  if (keepView) draw(); else setView(params.get("view") || "iso");
+  scheduleBVH();
+}
+
+let modelSub = "", stamp = "";
+function updateInfo() {
+  const t = Math.round(totalTris).toLocaleString("de");
+  $("#info").textContent = [modelSub, `${mm(size.x)} × ${mm(size.y)} × ${mm(size.z)} mm`,
+    parts.length > 1 ? `${parts.length} Teile` : "", `${t} Dreiecke`, opt.grid && gridStep ? `Raster ${gridStep} mm` : "", stamp]
+    .filter(Boolean).join(" · ");
+}
+
+function applyMaterials() {
+  for (const p of parts) {
+    const m = p.material, g = p.geometry;
+    let smooth = opt.smooth;
+    if (smooth && !g.attributes.normal) { if (g.index) g.computeVertexNormals(); else smooth = false; }   // CAD parts: per B-rep face
+    const op = opt.xray ? Math.min(p.userData.opacity, 0.2) : p.userData.opacity;
+    Object.assign(m, { flatShading: !smooth, wireframe: opt.wire, opacity: op, transparent: op < 1, depthWrite: op >= 1,
+                       side: opt.xray ? THREE.FrontSide : THREE.DoubleSide });
+    m.needsUpdate = true;
+  }
 }
 
 function buildEdges() {
   for (const p of parts) {
     if (p.userData.edges) { p.remove(p.userData.edges); p.userData.edges.geometry.dispose(); p.userData.edges = null; }
-    if (edgesOn && p.userData.tris < 300000) {
+    if (opt.edges && p.userData.tris < 300000) {
       const e = new THREE.LineSegments(new THREE.EdgesGeometry(p.geometry, 30),
-        new THREE.LineBasicMaterial({ color: 0x111111, clippingPlanes: [clipPlane] }));
+        new THREE.LineBasicMaterial({ color: 0x10141a, transparent: true, opacity: 0.6, clippingPlanes: [clipPlane] }));
       p.add(e); p.userData.edges = e;
     }
   }
-  document.getElementById("edges").classList.toggle("on", !!edgesOn);
 }
 
-function fitOrtho(cam, dir, aspect) {
-  const d = Math.max(size.x, size.y, size.z) * 2 + 10;
+let gridObj = null;
+function buildGrid() {
+  if (gridObj) { helpers.remove(gridObj); gridObj.geometry.dispose(); gridObj.material.dispose(); gridObj = null; }
+  gridStep = 0;
+  if (!opt.grid || !parts.length) return;
+  const ext = Math.max(size.x, size.y, 1) * 1.6;
+  gridStep = 10 ** Math.floor(Math.log10(ext / 8));
+  const n = Math.ceil(ext / gridStep / 2) * 2;
+  const css = getComputedStyle(document.documentElement);
+  gridObj = new THREE.GridHelper(n * gridStep, n, css.getPropertyValue("--grid1").trim(), css.getPropertyValue("--grid2").trim());
+  gridObj.rotation.x = Math.PI / 2;
+  gridObj.position.set(Math.round(center.x / gridStep) * gridStep, Math.round(center.y / gridStep) * gridStep, box.min.z - diag * 1e-3);
+  helpers.add(gridObj);
+}
+
+function applyExplode() {
+  for (const p of parts) p.position.copy(p.userData.center).sub(center).multiplyScalar(explodeT * 1.5);
+}
+
+// ---------------------------------------------------------------- cameras, views
+const DIRS = { iso: [1, -1.3, 0.9], front: [0, -1, 0], top: [0, -1e-4, 1], right: [1, 0, 0] };
+
+function setOrtho(on) {
+  const t = Math.tan(THREE.MathUtils.degToRad(persp.fov / 2));
+  if (on && controls.object !== orthoMain) {
+    const dt = persp.position.distanceTo(controls.target);
+    orthoMain.position.copy(persp.position); orthoMain.quaternion.copy(persp.quaternion); orthoMain.up.copy(persp.up);
+    orthoMain.userData.h = dt * t; orthoMain.zoom = 1;
+    controls.object = orthoMain;
+  } else if (!on && controls.object !== persp) {
+    const dt = orthoMain.userData.h / orthoMain.zoom / t;
+    const dir = orthoMain.position.clone().sub(controls.target).normalize();
+    persp.position.copy(controls.target).addScaledVector(dir, dt); persp.quaternion.copy(orthoMain.quaternion); persp.up.copy(orthoMain.up);
+    controls.object = persp;
+  }
+  opt.ortho = on;
+  syncButtons();
+}
+
+function mainAspect() {
+  return gridMode ? view.clientWidth / Math.max(view.clientHeight, 1) : view.clientWidth / Math.max(view.clientHeight, 1);
+}
+
+// camera on `dir` from the centre so that all 8 bounding-box corners fit (tight for flat / long parts)
+function fit(dir, aspect = mainAspect()) {
+  const cam = controls.object, d = new THREE.Vector3(...dir).normalize();
+  cam.up.copy(Z); cam.position.copy(center).add(d); cam.lookAt(center); cam.updateMatrixWorld();
+  const inv = cam.quaternion.clone().invert(), t = Math.tan(THREE.MathUtils.degToRad(persp.fov / 2)) * 0.88;
+  let need = 1e-3;
+  for (let i = 0; i < 8; i++) {
+    const q = new THREE.Vector3(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z)
+      .sub(center).applyQuaternion(inv);                     // camera space, camera on +z
+    const r = Math.max(Math.abs(q.x) / aspect, Math.abs(q.y)) / t;
+    need = Math.max(need, cam.isOrthographicCamera ? r : r + q.z);
+  }
+  if (cam.isOrthographicCamera) {
+    cam.userData.h = need * t / 0.88; cam.zoom = 1;
+    cam.position.copy(center).addScaledVector(d, diag * 2 + 10);
+  } else cam.position.copy(center).addScaledVector(d, need);
+  controls.target.copy(center);
+  controls.update();
+}
+
+function setView(v) {
+  viewName = v;
+  gridMode = v === "grid";
+  if (!gridMode) setOrtho(v === "iso" ? orthoPref : true); else setOrtho(orthoPref);
+  syncButtons();
+  if (parts.length) fit(DIRS[gridMode ? "iso" : v], gridMode ? view.clientWidth / view.clientHeight : mainAspect());
+  draw();
+}
+
+function prepareMain(aspect) {
+  const cam = controls.object, dt = cam.position.distanceTo(controls.target);
+  if (cam.isPerspectiveCamera) Object.assign(cam, { aspect, near: Math.max(dt / 300, 1e-3), far: dt * 2 + diag * 4 });
+  else {
+    const h = cam.userData.h;
+    Object.assign(cam, { left: -h * aspect, right: h * aspect, top: h, bottom: -h, near: -(dt + diag * 4), far: dt + diag * 4 });
+  }
+  cam.updateProjectionMatrix();
+  return cam;
+}
+
+function prepareFixed(dir, aspect) {
+  const cam = fixed[dir], d = diag * 2 + 10;
   const w = { front: [size.x, size.z], top: [size.x, size.y], right: [size.y, size.z] }[dir];
-  const half = Math.max(w[0] / aspect, w[1]) * 0.58 + 1;
-  Object.assign(cam, { left: -half * aspect, right: half * aspect, top: half, bottom: -half, near: 0.1, far: d * 4 });
+  const half = Math.max(w[0] / aspect, w[1]) * 0.58 + 1e-3;
+  Object.assign(cam, { left: -half * aspect, right: half * aspect, top: half, bottom: -half, near: 0.01, far: d * 4 });
   const off = { front: [0, -d, 0], top: [0, 0, d], right: [d, 0, 0] }[dir];
   cam.position.set(center.x + off[0], center.y + off[1], center.z + off[2]);
   cam.up.set(0, dir === "top" ? 1 : 0, dir === "top" ? 0 : 1);
   cam.lookAt(center);
   cam.updateProjectionMatrix();
+  return cam;
 }
 
-function isoCamera(aspect) {
-  // distance at which all 8 bounding-box corners fit into the frustum (tight for flat / long parts)
-  const dir = new THREE.Vector3(1, -1.3, 0.9).normalize();
-  persp.position.copy(center).add(dir); persp.up.set(0, 0, 1); persp.lookAt(center); persp.updateMatrixWorld();
-  const ty = Math.tan(THREE.MathUtils.degToRad(persp.fov / 2)) * 0.92, tx = ty * aspect;
-  let dist = 1;
-  for (let i = 0; i < 8; i++) {
-    const c = new THREE.Vector3(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z);
-    const q = c.sub(center).applyQuaternion(persp.quaternion.clone().invert());   // camera space, camera at +dir
-    dist = Math.max(dist, Math.abs(q.x) / tx + q.z, Math.abs(q.y) / ty + q.z);
+// headlight from upper left (classic hillshade direction in the top view)
+function light(cam) {
+  const off = new THREE.Vector3(-0.55, 0.85, 1).applyQuaternion(cam.quaternion);
+  sun.position.copy(center).addScaledVector(off, diag * 2 + 1);
+  sun.target.position.copy(center); sun.target.updateMatrixWorld();
+}
+
+// ---------------------------------------------------------------- axes gizmo
+const gScene = new THREE.Scene(), gCam = new THREE.OrthographicCamera(-1.55, 1.55, 1.55, -1.55, 0.1, 10);
+for (const [dir, col, txt] of [[[1, 0, 0], "#e5484d", "X"], [[0, 1, 0], "#2fa36b", "Y"], [[0, 0, 1], "#3e7bfa", "Z"]]) {
+  const d = new THREE.Vector3(...dir);
+  gScene.add(new THREE.ArrowHelper(d, new THREE.Vector3(), 1, col, 0.3, 0.16));
+  const c = document.createElement("canvas"); c.width = c.height = 64;
+  const ctx = c.getContext("2d"); ctx.fillStyle = col; ctx.font = "bold 44px Segoe UI, sans-serif";
+  ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(txt, 32, 34);
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), depthTest: false }));
+  s.position.copy(d).multiplyScalar(1.32); s.scale.setScalar(0.5);
+  gScene.add(s);
+}
+function drawGizmo(cam, x, y, h, H) {
+  const s = 86;
+  gCam.position.set(0, 0, 4).applyQuaternion(cam.quaternion); gCam.quaternion.copy(cam.quaternion); gCam.updateMatrixWorld();
+  renderer.setViewport(x + 4, H - (y + h) + 4, s, s); renderer.setScissor(x + 4, H - (y + h) + 4, s, s);
+  renderer.autoClear = false; renderer.clearDepth(); renderer.render(gScene, gCam); renderer.autoClear = true;
+}
+
+// ---------------------------------------------------------------- draw
+let drawQueued = false;
+function draw() {
+  const W = view.clientWidth, H = view.clientHeight;
+  if (!W || !H) return;
+  const px = renderer.getSize(new THREE.Vector2());
+  if (px.x !== W || px.y !== H) renderer.setSize(W, H);
+  overlay.innerHTML = "";
+  const h2 = H / 2, w2 = W / 2;
+  const views = gridMode
+    ? [["main", 0, 0, w2, h2], ["front", w2, 0, W - w2, h2], ["top", 0, h2, w2, H - h2], ["right", w2, h2, W - w2, H - h2]]
+    : [["main", 0, 0, W, H]];
+  lastViews = [];
+  renderer.setScissor(0, 0, W, H); renderer.clear();
+  for (const [v, x, y, w, h] of views) {
+    const cam = v === "main" ? prepareMain(w / h) : prepareFixed(v, w / h);
+    light(cam);
+    renderer.setViewport(x, H - y - h, w, h); renderer.setScissor(x, H - y - h, w, h);
+    renderer.render(scene, cam);
+    lastViews.push({ v, cam, x, y, w, h });
+    if (gridMode) {
+      overlay.insertAdjacentHTML("beforeend", `<div class="vlabel" style="left:${x + 8}px;top:${y + 8}px">${
+        { main: opt.ortho ? "Iso (ortho)" : "Iso", front: "Vorne (−Y)", top: "Oben (+Z)", right: "Rechts (+X)" }[v]}</div>`);
+    }
+    if (v === "main") drawGizmo(cam, x, y, h, H);
   }
-  persp.position.copy(center).add(dir.multiplyScalar(dist));
-  persp.near = dist / 100; persp.far = dist * 10;
-  controls.target.copy(center);
+  if (gridMode) overlay.insertAdjacentHTML("beforeend",
+    `<div class="vline" style="left:${w2}px;top:0;width:1px;height:${H}px"></div><div class="vline" style="top:${h2}px;left:0;height:1px;width:${W}px"></div>`);
+  drawMeasureLabel();
+  const pv = $("#pivot");
+  if (drag?.pivot) { const s = project(drag.pivot); pv.style.display = s ? "block" : "none"; if (s) { pv.style.left = `${s.x}px`; pv.style.top = `${s.y}px`; } }
+  else pv.style.display = "none";
+}
+function requestDraw() { if (!drawQueued) { drawQueued = true; requestAnimationFrame(() => { drawQueued = false; draw(); }); } }
+
+function project(p) {
+  const v = lastViews[0];
+  if (!v) return null;
+  const q = p.clone().project(v.cam);
+  if (q.z > 1) return null;
+  return { x: v.x + (q.x + 1) / 2 * v.w, y: v.y + (1 - q.y) / 2 * v.h };
 }
 
-function setView(v) {
-  mode = v;
-  document.querySelectorAll("[data-view]").forEach((b) => b.classList.toggle("on", b.dataset.view === v));
-  controls.enabled = v === "iso" || v === "grid";
-  if (v === "iso" || v === "grid") isoCamera(innerWidth / innerHeight / (v === "grid" ? 1 : 1));
-  controls.update();
-  draw();
-}
-
+// ---------------------------------------------------------------- section
 function setClip(axis, t = clipT) {
-  clipAxis = axis; clipT = t;
-  document.getElementById("clipAxis").value = axis;
-  document.getElementById("clipPos").value = t;
-  if (!axis) { clipPlane.constant = 1e9; clipPlane.normal.set(-1, 0, 0); }
+  clipAxis = axis || ""; clipT = t;
+  $("#clipAxis").value = clipAxis; $("#clipPos").value = t; $("#clipPos").disabled = !clipAxis;
+  if (!clipAxis) { clipPlane.normal.set(-1, 0, 0); clipPlane.constant = 1e9; }
   else {
-    const i = "xyz".indexOf(axis);
+    const i = "xyz".indexOf(clipAxis);
     // keep the half facing away from the matching camera (front looks from -Y, right from +X, top from +Z),
     // so that view and the iso view look straight at the cut
-    const sgn = axis === "y" ? 1 : -1;
-    const n = new THREE.Vector3(); n.setComponent(i, sgn);
-    clipPlane.normal.copy(n);
+    const sgn = (clipAxis === "y" ? 1 : -1) * (clipFlip ? -1 : 1);
+    clipPlane.normal.set(0, 0, 0).setComponent(i, sgn);
     clipPlane.constant = -sgn * (box.min.getComponent(i) + t * (box.max.getComponent(i) - box.min.getComponent(i)));
   }
   draw();
 }
 
-const labels = [];
-function label(text, x, y) {
-  const el = document.createElement("div"); el.className = "vlabel"; el.textContent = text;
-  el.style.left = `${x + 8}px`; el.style.top = `${y + 6}px`; document.body.appendChild(el); labels.push(el);
+// ---------------------------------------------------------------- picking (BVH from CDN when available)
+let bvh = null, bvhTimer = 0;
+import("https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.8.3/build/index.module.js")
+  .then((m) => { bvh = m; THREE.Mesh.prototype.raycast = m.acceleratedRaycast; scheduleBVH(); })
+  .catch(() => { /* plain raycasting */ });
+function scheduleBVH() {
+  if (!bvh) return;
+  clearTimeout(bvhTimer);
+  bvhTimer = setTimeout(() => { for (const p of parts) if (!p.geometry.boundsTree) p.geometry.boundsTree = new bvh.MeshBVH(p.geometry); }, 30);
+}
+const fastPick = () => totalTris < 200000 || parts.every((p) => p.geometry.boundsTree);
+
+const ray = new THREE.Raycaster();
+function viewAt(e) {
+  const r = canvas.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  const v = lastViews.find((v) => x >= v.x && x < v.x + v.w && y >= v.y && y < v.y + v.h);
+  return v ? { v, x, y } : null;
+}
+function pick(e) {
+  const at = viewAt(e);
+  if (!at) return null;
+  const { v, x, y } = at;
+  ray.setFromCamera(new THREE.Vector2((x - v.x) / v.w * 2 - 1, -(y - v.y) / v.h * 2 + 1), v.cam);
+  ray.firstHitOnly = !clipAxis;
+  const hit = ray.intersectObjects(parts.filter((p) => p.visible), false).find((h) => clipPlane.distanceToPoint(h.point) >= -1e-6);
+  return hit ? { point: hit.point, part: hit.object, view: v } : null;
 }
 
-function draw() {
-  const W = innerWidth, H = innerHeight, top = document.getElementById("bar").getBoundingClientRect().bottom + 4;
-  renderer.setSize(W, H);
-  labels.splice(0).forEach((l) => l.remove());
-  sun.position.copy(center).add(new THREE.Vector3(1, -1.5, 2).multiplyScalar(size.length() + 1));
-  sun.target.position.copy(center);
-  const views = mode === "grid"
-    ? [["iso", 0, top, W / 2, (H - top) / 2], ["front", W / 2, top, W / 2, (H - top) / 2],
-       ["top", 0, top + (H - top) / 2, W / 2, (H - top) / 2], ["right", W / 2, top + (H - top) / 2, W / 2, (H - top) / 2]]
-    : [[mode, 0, top, W, H - top]];
-  for (const [v, x, y, w, h] of views) {
-    const cam = v === "iso" ? persp : ortho[v];
-    if (v === "iso") { persp.aspect = w / h; persp.updateProjectionMatrix(); } else fitOrtho(cam, v, w / h);
-    renderer.setViewport(x, H - y - h, w, h);
-    renderer.setScissor(x, H - y - h, w, h);
-    renderer.render(scene, cam);
-    if (mode === "grid") label({ iso: "Iso", front: "Vorne (−Y)", top: "Oben (+Z)", right: "Rechts (+X)" }[v], x, y);
+// ---------------------------------------------------------------- orbit around the point under the cursor
+let drag = null;
+function orbit(P, az, el) {
+  const cam = controls.object;
+  const right = new THREE.Vector3(1, 0, 0).applyQuaternion(cam.quaternion);
+  const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(cam.quaternion);
+  const qe = new THREE.Quaternion().setFromAxisAngle(right, el);
+  const f2 = fwd.clone().applyQuaternion(qe);
+  // stay off the poles and never flip over them (Z stays up)
+  if (Math.abs(f2.z) > 0.9995 || f2.x * fwd.x + f2.y * fwd.y < 0) qe.identity();
+  const q = new THREE.Quaternion().setFromAxisAngle(Z, az).multiply(qe);
+  for (const p of [cam.position, controls.target]) p.sub(P).applyQuaternion(q).add(P);
+  cam.up.copy(Z); cam.lookAt(controls.target);
+  if (!gridMode && viewName) { viewName = null; syncButtons(); }
+  draw();
+}
+canvas.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  const at = viewAt(e);
+  drag = { x: e.clientX, y: e.clientY, lx: e.clientX, ly: e.clientY, moved: false, ev: e,
+           rotate: !(e.shiftKey || e.ctrlKey || e.metaKey) && at?.v.v === "main" };
+  $("#tip").style.display = "none";
+});
+addEventListener("pointermove", (e) => {
+  if (!drag) return hover(e);
+  if (!drag.moved && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 4) return;
+  if (!drag.moved) {
+    drag.moved = true;
+    if (drag.rotate) { drag.pivot = (fastPick() && pick(drag.ev)?.point) || controls.target.clone(); canvas.style.cursor = "grabbing"; }
   }
-}
-
-document.querySelectorAll("[data-view]").forEach((b) => b.onclick = () => setView(b.dataset.view));
-document.getElementById("edges").onclick = () => { edgesOn = !edgesOn; buildEdges(); draw(); };
-document.getElementById("clipAxis").onchange = (e) => setClip(e.target.value);
-document.getElementById("clipPos").oninput = (e) => setClip(clipAxis, +e.target.value);
-document.getElementById("partsBtn").onclick = () => document.getElementById("parts").classList.toggle("hidden");
-addEventListener("resize", () => setView(mode));
-addEventListener("dragover", (e) => e.preventDefault());
-addEventListener("drop", async (e) => {
-  e.preventDefault();
-  const file = e.dataTransfer.files[0];
-  if (file) new GLTFLoader().parse(await file.arrayBuffer(), "", (g) => setModel(g, file.name));
+  if (drag.rotate) {
+    const k = 2 * Math.PI / canvas.clientHeight;
+    orbit(drag.pivot, -(e.clientX - drag.lx) * k, -(e.clientY - drag.ly) * k);
+  }
+  drag.lx = e.clientX; drag.ly = e.clientY;
+});
+addEventListener("pointerup", (e) => {
+  if (!drag) return;
+  const click = !drag.moved && e.button === 0;
+  drag = null;
+  canvas.style.cursor = opt.measure ? "crosshair" : "";
+  if (click && opt.measure) { const h = pick(e); if (h) addMeasurePoint(h.point); }
+  draw();
+});
+canvas.addEventListener("dblclick", (e) => {
+  if (opt.measure) return;
+  const h = pick(e);
+  isolate(h && isolated !== h.part ? h.part : null);
 });
 
-let resolveReady;
-const ready = new Promise((r) => resolveReady = r);
-window.viewer = {
-  ready, setView, setClip,
-  edges: (on) => { edgesOn = on; buildEdges(); draw(); },
-  show: (names) => { parts.forEach((p) => p.visible = !names || names.some((n) => p.name.includes(n))); draw(); },
-  // close-up for checking details: look at point p (mm) from direction dir at distance d, perspective view
-  focus: (p, d, dir = [0.4, -1, 1.2]) => {
-    setView("iso");
-    const c = new THREE.Vector3(...p);
-    persp.position.copy(c).add(new THREE.Vector3(...dir).normalize().multiplyScalar(d));
-    persp.near = d / 100; persp.far = d * 100;
-    controls.target.copy(c); controls.update(); draw();
-  },
-  info: () => ({ size: size.toArray(), min: box.min.toArray(), max: box.max.toArray(), parts: parts.map((p) => p.name) }),
+let hoverQueued = false;
+function hover(e) {
+  if (hoverQueued || e.buttons || e.target !== canvas) { if (e.target !== canvas) setHover(null); return; }
+  hoverQueued = true;
+  requestAnimationFrame(() => {
+    hoverQueued = false;
+    const tip = $("#tip");
+    const h = fastPick() ? pick(e) : null;
+    setHover(h?.part || null);
+    if (!h) { tip.style.display = "none"; return; }
+    const r = view.getBoundingClientRect(), p = h.point;
+    tip.innerHTML = opt.measure ? `${mm(p.x)}, ${mm(p.y)}, ${mm(p.z)} mm` : esc(h.part.name);
+    if (opt.measure && parts.length > 1) tip.innerHTML += ` <span style="color:var(--muted)">· ${esc(h.part.name)}</span>`;
+    tip.style.display = "block";
+    tip.style.left = `${e.clientX - r.left + 14}px`; tip.style.top = `${e.clientY - r.top + 14}px`;
+  });
+}
+function setHover(p) {
+  if (p === hovered) return;
+  if (hovered) hovered.material.emissive.set(0x000000);
+  hovered = p;
+  if (p) p.material.emissive.copy(ACCENT).multiplyScalar(0.35);
+  document.querySelectorAll("#partList .row").forEach((r) => r.classList.toggle("hl", parts[r.dataset.i] === p));
+  requestDraw();
+}
+function isolate(p) {
+  isolated = p;
+  parts.forEach((q) => q.visible = !p || q === p);
+  renderParts(); draw();
+}
+
+// ---------------------------------------------------------------- measure
+const mPts = [], mGroup = new THREE.Group();
+helpers.add(mGroup);
+function addMeasurePoint(p) {
+  if (mPts.length === 2) clearMeasure();
+  mPts.push(p.clone());
+  rebuildMeasure();
+}
+function clearMeasure() { mPts.length = 0; rebuildMeasure(); }
+function rebuildMeasure() {
+  mGroup.children.forEach((o) => { o.geometry.dispose(); o.material.dispose(); });
+  mGroup.clear();
+  if (mPts.length) {
+    const g = new THREE.BufferGeometry().setFromPoints(mPts);
+    const pts = new THREE.Points(g, new THREE.PointsMaterial({ color: ACCENT, size: 9, sizeAttenuation: false, depthTest: false }));
+    pts.renderOrder = 10; mGroup.add(pts);
+    if (mPts.length === 2) {
+      const l = new THREE.Line(g.clone(), new THREE.LineBasicMaterial({ color: ACCENT, depthTest: false }));
+      l.renderOrder = 10; mGroup.add(l);
+    }
+  }
+  const hud = $("#hud");
+  if (mPts.length === 2) {
+    const d = mPts[1].clone().sub(mPts[0]);
+    hud.innerHTML = `<b>${mm(d.length())} mm</b><span>ΔX ${mm(Math.abs(d.x))}</span><span>ΔY ${mm(Math.abs(d.y))}</span><span>ΔZ ${mm(Math.abs(d.z))}</span>`;
+  } else if (mPts.length === 1) {
+    const p = mPts[0];
+    hud.innerHTML = `Punkt 1: ${mm(p.x)}, ${mm(p.y)}, ${mm(p.z)} mm<span>zweiten Punkt anklicken</span>`;
+  } else hud.innerHTML = opt.measure ? "Ersten Punkt anklicken<span>Esc löscht</span>" : "";
+  hud.style.display = hud.innerHTML ? "block" : "none";
+  draw();
+}
+function drawMeasureLabel() {
+  if (mPts.length !== 2) return;
+  const s = project(mPts[0].clone().add(mPts[1]).multiplyScalar(0.5));
+  if (s) overlay.insertAdjacentHTML("beforeend",
+    `<div class="mlabel" style="left:${s.x}px;top:${s.y}px">${mm(mPts[0].distanceTo(mPts[1]))} mm</div>`);
+}
+
+// ---------------------------------------------------------------- toggles, UI
+const optActions = {
+  edges: buildEdges, smooth: applyMaterials, xray: applyMaterials, wire: applyMaterials,
+  grid: () => { buildGrid(); store.set("grid", opt.grid ? "1" : "0"); updateInfo(); },
+  ortho: () => { setOrtho(opt.ortho); if (!gridMode && viewName === "iso" || gridMode) orthoPref = opt.ortho; },
+  measure: () => { canvas.style.cursor = opt.measure ? "crosshair" : ""; if (!opt.measure) clearMeasure(); else rebuildMeasure(); },
+};
+function toggle(k, v = !opt[k]) {
+  opt[k] = !!v;
+  if (k === "ortho") { setOrtho(opt.ortho); if (gridMode || viewName === "iso" || !viewName) orthoPref = opt.ortho; }
+  else optActions[k]();
+  syncButtons(); draw();
+}
+function syncButtons() {
+  document.querySelectorAll("[data-view]").forEach((b) => b.classList.toggle("on", gridMode ? b.dataset.view === "grid" : b.dataset.view === viewName));
+  document.querySelectorAll("[data-opt]").forEach((b) => b.classList.toggle("on", !!opt[b.dataset.opt]));
+  $("#followBtn").classList.toggle("on", follow);
+}
+document.querySelectorAll("[data-view]").forEach((b) => b.onclick = () => setView(b.dataset.view));
+document.querySelectorAll("[data-opt]").forEach((b) => b.onclick = () => toggle(b.dataset.opt));
+$("#fitBtn").onclick = fitCurrent;
+$("#clipAxis").onchange = (e) => setClip(e.target.value);
+$("#clipPos").oninput = (e) => setClip(clipAxis, +e.target.value);
+$("#clipFlip").onclick = () => { clipFlip = !clipFlip; setClip(clipAxis); };
+$("#explode").oninput = (e) => { explodeT = +e.target.value; applyExplode(); draw(); };
+$("#sideBtn").onclick = toggleSide;
+$("#themeBtn").onclick = () => setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+$("#shotBtn").onclick = screenshot;
+$("#helpBtn").onclick = () => $("#help").style.display = "flex";
+$("#help").onclick = () => $("#help").style.display = "none";
+$("#followBtn").onclick = () => setFollow(!follow);
+$("#search").oninput = () => renderModels(true);
+$("#allParts").onclick = () => {
+  const on = !parts.every((p) => p.visible);
+  isolated = null; parts.forEach((p) => p.visible = on); renderParts(); draw();
 };
 
-// reload automatically when the GLB is rewritten (script re-run), keeping camera, section and view
-let stamp = null;
-async function lastModified() {
-  try { return (await fetch(f, { method: "HEAD", cache: "no-store" })).headers.get("last-modified"); } catch { return null; }
+function fitCurrent() {
+  if (gridMode) return setView("grid");
+  const cam = controls.object;
+  fit(cam.position.clone().sub(controls.target).toArray());
+  draw();
 }
-async function watch() {
-  const s = await lastModified();
-  if (s && stamp && s !== stamp) {
-    stamp = s;
-    new GLTFLoader().load(`${f}?t=${Date.now()}`, (g) => setModel(g, f.split("/").pop(), true));
-  }
-  setTimeout(watch, 1500);
+function toggleSide() {
+  document.body.classList.toggle("noside");
+  store.set("side", document.body.classList.contains("noside") ? "0" : "1");
+}
+function setTheme(t) {
+  document.documentElement.dataset.theme = t;
+  store.set("theme", t);
+  buildGrid(); draw();
+}
+function screenshot() {
+  draw();
+  const c = document.createElement("canvas");
+  c.width = canvas.width; c.height = canvas.height;
+  const ctx = c.getContext("2d");
+  ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
+  ctx.fillRect(0, 0, c.width, c.height);
+  ctx.drawImage(canvas, 0, 0);
+  c.toBlob((b) => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(b); a.download = `${$("#name").textContent || "cad"}.png`; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  });
 }
 
-const f = params.get("f");
-if (f) {
-  lastModified().then((s) => { stamp = s; setTimeout(watch, 1500); });
-  new GLTFLoader().load(f, (g) => { setModel(g, f.split("/").pop()); resolveReady(window.viewer.info()); },
-    (p) => { if (p.total) document.getElementById("msg").textContent = `Lade … ${Math.round(p.loaded / p.total * 100)} %`; },
-    (err) => { document.getElementById("msg").textContent = `Fehler: ${err.message || err}`; resolveReady({ error: String(err) }); });
-} else {
-  document.getElementById("msg").textContent = "GLB-Datei hierher ziehen oder ?f=pfad/datei.glb";
+addEventListener("keydown", (e) => {
+  if (e.target.matches("input[type=search], select") && e.key !== "Escape") return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const k = e.key.toLowerCase();
+  const views = { 1: "iso", 2: "front", 3: "top", 4: "right", 5: "grid" };
+  const opts = { e: "edges", s: "smooth", x: "xray", w: "wire", g: "grid", o: "ortho", m: "measure" };
+  if (views[k]) setView(views[k]);
+  else if (opts[k]) toggle(opts[k]);
+  else if (k === "f") fitCurrent();
+  else if (k === "c" && e.shiftKey) { clipFlip = !clipFlip; setClip(clipAxis); }
+  else if (k === "c") setClip(["", "x", "y", "z"][(["", "x", "y", "z"].indexOf(clipAxis) + 1) % 4]);
+  else if (k === "p") screenshot();
+  else if (k === "t") $("#themeBtn").click();
+  else if (k === "b") toggleSide();
+  else if (k === "l") setFollow(!follow);
+  else if (e.key === "?") $("#help").style.display = "flex";
+  else if (e.key === "Escape") {
+    $("#help").style.display = "none";
+    if (mPts.length) clearMeasure(); else if (opt.measure) toggle("measure", false); else isolate(null);
+    e.target.blur?.();
+  } else return;
+  e.preventDefault();
+});
+new ResizeObserver(() => draw()).observe(view);
+
+// ---------------------------------------------------------------- lists
+function swatch(p) {
+  const c = p.geometry.attributes.color;
+  if (!c) return `#${p.material.color.getHexString()}`;
+  const seen = [];
+  for (let i = 0; i < c.count && seen.length < 4; i += Math.max(1, Math.floor(c.count / 4000))) {
+    const h = `#${new THREE.Color().setRGB(c.getX(i), c.getY(i), c.getZ(i)).getHexString()}`;
+    if (!seen.includes(h)) seen.push(h);
+  }
+  return seen.length > 1 ? `linear-gradient(135deg, ${seen.join(", ")})` : seen[0];
 }
+function renderParts() {
+  $("#partCount").textContent = parts.length;
+  $("#allParts").classList.toggle("on", parts.every((p) => p.visible));
+  const list = $("#partList");
+  list.innerHTML = parts.map((p, i) => `<div class="row${p.visible ? "" : " off"}${isolated === p ? " active" : ""}" data-i="${i}">
+    <input type="checkbox"${p.visible ? " checked" : ""}><span class="sw" style="background:${swatch(p)}"></span>
+    <span class="n" title="${esc(p.name)}">${esc(p.name)}</span><span class="m">${fmtCount(p.userData.tris)}</span></div>`).join("")
+    || '<div class="empty">–</div>';
+  list.querySelectorAll(".row").forEach((r) => {
+    const p = parts[r.dataset.i];
+    r.querySelector("input").onclick = (e) => { e.stopPropagation(); p.visible = e.target.checked; isolated = null; renderParts(); draw(); };
+    r.onclick = () => isolate(isolated === p ? null : p);
+    r.onmouseenter = () => setHover(p);
+    r.onmouseleave = () => setHover(null);
+  });
+}
+const fmtCount = (n) => n >= 1e6 ? `${(n / 1e6).toFixed(1)} M` : n >= 1e3 ? `${Math.round(n / 1e3)} k` : `${Math.round(n)}`;
+const fmtSize = (b) => b >= 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1e3))} kB`;
+function ago(t) {
+  const s = Date.now() / 1000 - t;
+  if (s < 60) return "gerade";
+  if (s < 3600) return `vor ${Math.floor(s / 60)} min`;
+  if (s < 86400) return `vor ${Math.floor(s / 3600)} h`;
+  return new Date(t * 1000).toLocaleDateString("de", { day: "2-digit", month: "2-digit" });
+}
+let modelsSig = "";
+function renderModels(force = false) {
+  const q = $("#search").value.trim().toLowerCase();
+  const shown = models.filter((m) => !q || m.path.toLowerCase().includes(q));
+  const sig = JSON.stringify([shown.map((m) => m.path + m.mtime), current?.path, Math.floor(Date.now() / 60000)]);
+  if (!force && sig === modelsSig) return;
+  modelsSig = sig;
+  $("#modelCount").textContent = models.length;
+  const byProject = new Map();
+  for (const m of shown) { if (!byProject.has(m.project)) byProject.set(m.project, []); byProject.get(m.project).push(m); }
+  const list = $("#modelList");
+  list.innerHTML = [...byProject].map(([proj, ms]) => `<div class="proj">${esc(proj)}</div>` + ms.map((m) =>
+    `<div class="row${current?.path === m.path ? " active" : ""}" data-path="${esc(m.path)}" title="${esc(m.path)}">
+       <span class="n">${esc(m.name)}</span><span class="m">${ago(m.mtime)} · ${fmtSize(m.size)}</span></div>`).join("")).join("")
+    || `<div class="empty">${apiOk ? "Keine Vorschauen gefunden" : "Liste braucht serve.py"}</div>`;
+  list.querySelectorAll(".row").forEach((r) => r.onclick = () => { setFollow(false); open(r.dataset.path); });
+}
+
+// ---------------------------------------------------------------- loading, follow newest, auto reload
+let models = [], apiOk = false, current = null, loading = false, follow = !params.get("f");
+let resolveReady;
+const ready = new Promise((r) => resolveReady = r);
+
+function progress(f) {
+  const el = $("#progress");
+  el.style.width = f == null ? "0" : `${Math.round(f * 100)}%`;
+  el.style.opacity = f == null ? 0 : 1;
+}
+function load(path, mtime = null, keepView = false) {
+  loading = true;
+  progress(0.05);
+  if (!parts.length || !keepView) $("#msg").textContent = "Lade …";
+  new GLTFLoader().load(`${path}?t=${mtime ?? Date.now()}`, (g) => {
+    loading = false; progress(null);
+    current = { path, mtime };
+    const proj = path.split("/")[1] && path.startsWith("projects/") ? path.split("/")[1] : "";
+    stamp = keepView ? `aktualisiert ${new Date().toLocaleTimeString("de")}` : "";
+    setModel(g, path.split("/").pop().replace(/\.glb$/i, ""), keepView, proj);
+    resolveReady(window.viewer.info());
+  }, (p) => { if (p.total) progress(Math.max(0.05, p.loaded / p.total)); },
+  (err) => {
+    loading = false; progress(null);
+    $("#msg").textContent = `Fehler beim Laden von ${path}: ${err.message || err}`;
+    resolveReady({ error: String(err) });
+  });
+}
+function open(path) {
+  const u = new URL(location.href);
+  u.searchParams.set("f", path);
+  history.replaceState(null, "", u);
+  const m = models.find((m) => m.path === path);
+  load(path, m?.mtime ?? null, false);
+}
+function setFollow(on) {
+  follow = on;
+  syncButtons();
+  if (on) {
+    const u = new URL(location.href); u.searchParams.delete("f"); history.replaceState(null, "", u);
+    poll(true);
+  }
+}
+async function lastModified(path) {
+  try { return (await fetch(path, { method: "HEAD", cache: "no-store" })).headers.get("last-modified"); } catch { return null; }
+}
+let pollTimer = 0;
+async function poll(once = false) {
+  clearTimeout(pollTimer);
+  try {
+    const r = await fetch("/api/models", { cache: "no-store" });
+    apiOk = r.ok && (r.headers.get("content-type") || "").includes("json");
+    if (apiOk) models = await r.json();
+  } catch { apiOk = false; }
+  if (!loading) {
+    if (apiOk) {
+      const target = follow ? models[0] : models.find((m) => m.path === current?.path);
+      if (current && target && current.path === target.path && current.mtime == null) current.mtime = target.mtime;
+      if (target && (!current || target.path !== current.path || target.mtime !== current.mtime)) {
+        load(target.path, target.mtime, !!current && target.path === current.path);
+      } else if (!current && follow && !parts.length) {
+        $("#msg").textContent = "Noch keine Vorschau – preview() in einem Skript aufrufen oder eine GLB-Datei hierher ziehen";
+        resolveReady({ error: "no models" });
+      }
+    } else if (current) {           // plain http.server: watch the open file only
+      const s = await lastModified(current.path);
+      if (s && current.lm && s !== current.lm) load(current.path, Date.now(), true);
+      if (s && current) current.lm = s;
+    }
+  }
+  renderModels();
+  if (!once) pollTimer = setTimeout(poll, 1500);
+}
+
+// drag & drop
+let dragDepth = 0;
+addEventListener("dragenter", (e) => { e.preventDefault(); if (++dragDepth === 1) $("#drop").style.display = "flex"; });
+addEventListener("dragleave", () => { if (--dragDepth === 0) $("#drop").style.display = "none"; });
+addEventListener("dragover", (e) => e.preventDefault());
+addEventListener("drop", async (e) => {
+  e.preventDefault(); dragDepth = 0; $("#drop").style.display = "none";
+  const file = e.dataTransfer.files[0];
+  if (!file) return;
+  setFollow(false); current = null;
+  new GLTFLoader().parse(await file.arrayBuffer(), "", (g) => setModel(g, file.name.replace(/\.glb$/i, ""), false, "lokale Datei"));
+});
+
+// ---------------------------------------------------------------- API (used by Claude in the browser pane)
+window.viewer = {
+  ready, setView, info: () => ({
+    file: current?.path ?? null, size: size.toArray(), min: box.min.toArray(), max: box.max.toArray(),
+    parts: parts.map((p) => p.name), triangles: totalTris,
+  }),
+  setClip: (axis, t = 0.5, flip = false) => { clipFlip = flip; setClip(axis, t); },
+  edges: (on = true) => toggle("edges", on), smooth: (on = true) => toggle("smooth", on), xray: (on = true) => toggle("xray", on),
+  wire: (on = true) => toggle("wire", on), grid: (on = true) => toggle("grid", on), ortho: (on = true) => toggle("ortho", on),
+  explode: (t) => { explodeT = t; $("#explode").value = t; applyExplode(); draw(); },
+  show: (names) => { isolated = null; parts.forEach((p) => p.visible = !names || names.some((n) => p.name.includes(n))); renderParts(); draw(); },
+  // close-up for checking details: look at point p (mm) from direction dir at distance d, perspective view
+  focus: (p, d, dir = [0.4, -1, 1.2]) => {
+    gridMode = false; viewName = null; setOrtho(false);
+    const c = new THREE.Vector3(...p);
+    persp.up.copy(Z); persp.position.copy(c).add(new THREE.Vector3(...dir).normalize().multiplyScalar(d));
+    controls.target.copy(c); controls.update(); syncButtons(); draw();
+  },
+  measure: (a, b) => { clearMeasure(); addMeasurePoint(new THREE.Vector3(...a)); addMeasurePoint(new THREE.Vector3(...b)); return mPts[0].distanceTo(mPts[1]); },
+  load: (path) => { setFollow(false); open(path); return new Promise((r) => { const w = () => loading ? setTimeout(w, 50) : r(window.viewer.info()); setTimeout(w, 50); }); },
+  follow: (on = true) => setFollow(on),
+  camera: () => ({ position: controls.object.position.toArray(), target: controls.target.toArray(), ortho: opt.ortho }),
+};
+
+// ---------------------------------------------------------------- start
+setTheme(params.get("theme") || store.get("theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+if (params.get("side") === "0" || (params.get("side") !== "1" && store.get("side") === "0")) document.body.classList.add("noside");
+viewName = params.get("view") || "iso";
+syncButtons();
+if (params.get("f")) { current = null; load(params.get("f")); }
+poll();
 </script>
 </body>
 </html>

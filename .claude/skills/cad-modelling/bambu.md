@@ -100,5 +100,6 @@ with settings already applied, or needs more than one colour.
   = face mean z against `band_z`, black / lake faces from a per-face flag.
 - Show colour from slicer-only modifiers as decals: their top surface, lifted 0.1 mm or more above the part.
   Otherwise they disappear into rough surfaces.
-- The whole map, 1.5 M triangles and 65 MB of GLB, loads in under half a second. three.js handles meshes of
+- For terrain, call `preview(..., smooth=True)`. It stores smooth normals as bytes; without them the mountains look like shards.
+- The whole map, 1.5 M triangles and 86 MB of GLB, loads in under half a second. three.js handles meshes of
   that size easily.

@@ -7,7 +7,6 @@ import os
 
 import numpy as np
 from build123d import Align, Axis, Box, BuildPart, Locations, chamfer, export_step, export_stl
-from ocp_viewer import set_port, show
 
 from preview import preview, report
 
@@ -31,8 +30,6 @@ part.label = "verbinder"
 
 if __name__ == "__main__":
     report(part)
-    set_port(3939)
-    show(part)
     preview(part, "verbinder")
     os.makedirs(os.path.join(HERE, "exports"), exist_ok=True)
     export_step(part, os.path.join(HERE, "exports", "verbinder.step"))

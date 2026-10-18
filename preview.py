@@ -6,9 +6,11 @@ Usage in a part script:
     preview(part, "name")                       # -> <project>/exports/name.glb + viewer URL
     preview([("Halter", part), ("Düse", mock, "#c0c0c0", 0.5)], "name_montage")
     preview([("Land", (v, f), face_rgb)], "big")  # raw numpy mesh, per-face sRGB colours (N x 3, 0..1 or 0..255)
+    preview(items, "terrain", smooth=True)      # smooth shading (terrain), toggle in the viewer with S
 
-Open the printed URL (server: `python -m http.server 8765 --bind 127.0.0.1` in C:\\Users\\joshu\\cad,
-launch config "viewer"). viewer.html parameters: f=<glb path>, view=iso|front|top|right|grid, edges=0|1.
+Server: `python serve.py` (launch config "viewer"). http://127.0.0.1:8765/ always shows the newest preview
+(like a live viewer); the printed URL pins one file. viewer.html parameters: f=<glb path>,
+view=iso|front|top|right|grid, edges=0|1, smooth=0|1, side=0 (hide the sidebar), theme=light|dark.
 Coordinates stay in mm with Z up.
 """
 import json
@@ -66,14 +68,41 @@ def _items(objs):
     return out
 
 
-def write_glb(path, objs, tol=0.01):
-    """Write a GLB. Meshes with per-face colours are un-indexed (each face its own vertices)."""
+def _smooth_normals(v, f, crease=60):
+    """Per-corner unit normals (3M x 3) for smooth shading of terrain-like meshes.
+
+    Face normals (area weighted) are averaged over all faces sharing a vertex *position*, separately for faces
+    pointing up, down and sideways, so walls and the base stay sharp against the relief. Corners whose
+    averaged normal is more than `crease` degrees off their face stay flat."""
+    tri = v[f].astype(np.float64)
+    fn = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
+    fu = fn / (np.linalg.norm(fn, axis=1, keepdims=True) + 1e-30)
+    group = np.where(fu[:, 2] > 0.3, 0, np.where(fu[:, 2] < -0.3, 1, 2))
+    _, vid = np.unique(v, axis=0, return_inverse=True)
+    key = (vid.reshape(-1)[f] * 3 + group[:, None]).reshape(-1)
+    _, key = np.unique(key, return_inverse=True)
+    acc = np.stack([np.bincount(key, np.repeat(fn[:, k], 3)) for k in range(3)], 1)
+    n = acc[key]
+    n /= np.linalg.norm(n, axis=1, keepdims=True) + 1e-30
+    fu3 = np.repeat(fu, 3, axis=0)
+    sharp = (n * fu3).sum(1) < np.cos(np.radians(crease))
+    n[sharp] = fu3[sharp]
+    return n
+
+
+def write_glb(path, objs, tol=0.01, smooth=False):
+    """Write a GLB. Meshes with per-face colours or smooth normals are un-indexed (each face its own vertices).
+
+    smooth: False, True (= 60 deg crease) or a crease angle in degrees; normals are stored as bytes
+    (KHR_mesh_quantization)."""
     blob, views, accessors, meshes, nodes, materials = bytearray(), [], [], [], [], []
 
-    def add(arr, target, comp, typ, normalized=False, minmax=False):
+    def add(arr, target, comp, typ, normalized=False, minmax=False, stride=None):
         while len(blob) % 4:
             blob.append(0)
         views.append({"buffer": 0, "byteOffset": len(blob), "byteLength": arr.nbytes, "target": target})
+        if stride:
+            views[-1]["byteStride"] = stride
         blob.extend(arr.tobytes())
         acc = {"bufferView": len(views) - 1, "componentType": comp, "count": len(arr), "type": typ}
         if normalized:
@@ -90,16 +119,23 @@ def write_glb(path, objs, tol=0.01):
             continue
         tris_total += len(f)
         attrs = {}
-        if face_rgb is not None:
-            rgb = np.asarray(face_rgb, np.float32)
-            rgb = rgb / 255 if rgb.max() > 1 else rgb
+        if face_rgb is not None or smooth:
+            if smooth:
+                n = _smooth_normals(v, f, 60 if smooth is True else smooth)
+                n = np.hstack([np.round(n * 127), np.zeros((len(n), 1))]).astype(np.int8)   # 4-byte stride
             v = v[f.reshape(-1)]
-            col = np.repeat((_linear(np.clip(rgb, 0, 1)) * 255 + 0.5).astype(np.uint8), 3, axis=0)
-            col = np.hstack([col, np.full((len(col), 1), 255, np.uint8)])
             attrs["POSITION"] = add(np.ascontiguousarray(v), 34962, 5126, "VEC3", minmax=True)
-            attrs["COLOR_0"] = add(col, 34962, 5121, "VEC4", normalized=True)
+            if smooth:
+                attrs["NORMAL"] = add(n, 34962, 5120, "VEC3", normalized=True, stride=4)
+            base = _rgb(colour) + [alpha]
+            if face_rgb is not None:
+                rgb = np.asarray(face_rgb, np.float32)
+                rgb = rgb / 255 if rgb.max() > 1 else rgb
+                col = np.repeat((_linear(np.clip(rgb, 0, 1)) * 255 + 0.5).astype(np.uint8), 3, axis=0)
+                col = np.hstack([col, np.full((len(col), 1), 255, np.uint8)])
+                attrs["COLOR_0"] = add(col, 34962, 5121, "VEC4", normalized=True)
+                base = [1, 1, 1, alpha]
             prim = {"attributes": attrs}
-            base = [1, 1, 1, alpha]
         else:
             attrs["POSITION"] = add(np.ascontiguousarray(v), 34962, 5126, "VEC3", minmax=True)
             prim = {"attributes": attrs, "indices": add(f.reshape(-1), 34963, 5125, "SCALAR")}
@@ -116,24 +152,30 @@ def write_glb(path, objs, tol=0.01):
            "scene": 0, "scenes": [{"nodes": list(range(len(nodes)))}], "nodes": nodes, "meshes": meshes,
            "materials": materials, "accessors": accessors, "bufferViews": views,
            "buffers": [{"byteLength": len(blob)}]}
+    if smooth:
+        doc["extensionsUsed"] = doc["extensionsRequired"] = ["KHR_mesh_quantization"]
     js = json.dumps(doc, separators=(",", ":")).encode()
     js += b" " * (-len(js) % 4)
     blob.extend(b"\0" * (-len(blob) % 4))
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    with open(path, "wb") as fh:
+    tmp = path + ".tmp"                      # atomic: the viewer polls and must never read a half-written file
+    with open(tmp, "wb") as fh:
         fh.write(struct.pack("<III", 0x46546C67, 2, 12 + 8 + len(js) + 8 + len(blob)))
         fh.write(struct.pack("<II", len(js), 0x4E4F534A) + js)
         fh.write(struct.pack("<II", len(blob), 0x004E4942) + bytes(blob))
+    os.replace(tmp, path)
     return tris_total
 
 
-def preview(objs, name="preview", out_dir=None, tol=0.01, view="iso"):
-    """Write <project>/exports/<name>.glb (project = folder of the running script) and print the viewer URL."""
+def preview(objs, name="preview", out_dir=None, tol=0.01, view="iso", smooth=False):
+    """Write <project>/exports/<name>.glb (project = folder of the running script) and print the viewer URL.
+
+    Replaces a live viewer: http://127.0.0.1:8765/ follows the newest GLB, so re-running a script updates it."""
     if out_dir is None:
         main = getattr(sys.modules["__main__"], "__file__", None)
         out_dir = os.path.join(os.path.dirname(os.path.abspath(main)) if main else os.getcwd(), "exports")
     path = os.path.join(out_dir, f"{name}.glb")
-    tris = write_glb(path, objs, tol)
+    tris = write_glb(path, objs, tol, smooth)
     rel = os.path.relpath(path, ROOT).replace(os.sep, "/")
     url = f"http://127.0.0.1:{PORT}/viewer.html?f={rel}&view={view}"
     print(f"preview: {url}  ({tris} Dreiecke, {os.path.getsize(path) / 1e6:.1f} MB)")

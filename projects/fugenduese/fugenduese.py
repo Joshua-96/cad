@@ -34,7 +34,6 @@ from build123d import (
     make_face,
     revolve,
 )
-from ocp_viewer import show, set_port
 
 from preview import preview, report
 
@@ -154,8 +153,6 @@ pad_shell = (Cylinder(ro + pad_h, total_len, align=(Align.CENTER, Align.CENTER, 
 part += pad_shell & prism(slots=[(btn_w - 2, btn_z0 + 1, btn_z1 - 1)])
 
 # --- Output -------------------------------------------------------------
-set_port(3939)
-show(part)
 report(part)
 preview(part, NAME)
 os.makedirs(EXPORTS, exist_ok=True)

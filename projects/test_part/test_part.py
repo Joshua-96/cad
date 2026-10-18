@@ -1,11 +1,8 @@
 import os
 
 from build123d import Axis, Box, BuildPart, GridLocations, Hole, Locations, chamfer, export_step, export_stl, fillet
-from ocp_viewer import show, set_port
 
 from preview import preview
-
-set_port(3939)
 
 # Parameters (mm)
 length, width, thickness = 60, 40, 8
@@ -20,7 +17,6 @@ with BuildPart() as plate:
             Hole(hole_d / 2)
     chamfer(plate.edges().group_by(Axis.Z)[-1], length=0.8)
 
-show(plate)
 preview(plate, "test_part")
 EXPORTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exports")
 os.makedirs(EXPORTS, exist_ok=True)
