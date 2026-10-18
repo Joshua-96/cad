@@ -1,4 +1,4 @@
-"""Show the whole world map in ocp_viewer (http://127.0.0.1:3939/viewer): land coloured by height band
+"""Show the whole world map in cadview (http://127.0.0.1:8765): land coloured by height band
 (= AMS slot), lakes, ocean plates, black borders / lettering / graticule as decals on the surface.
 
 python preview_world_map.py   (needs exports/pieces.npz + bands.json from world_map.py)

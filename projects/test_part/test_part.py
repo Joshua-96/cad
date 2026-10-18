@@ -1,9 +1,7 @@
 import os
 
 from build123d import Axis, Box, BuildPart, GridLocations, Hole, Locations, chamfer, export_step, export_stl, fillet
-from ocp_viewer import show, set_port
-
-set_port(3939)
+from cadview import show
 
 # Parameters (mm)
 length, width, thickness = 60, 40, 8

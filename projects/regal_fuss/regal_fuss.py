@@ -26,7 +26,7 @@ from build123d import (
     fillet,
     make_face,
 )
-from ocp_viewer import show, set_port
+from cadview import show
 
 from preview import report
 
@@ -119,7 +119,6 @@ board -= [Pos(x, y, h_lower) * Cylinder(drill_d / 2, board_t, align=(Align.CENTE
           for x, y in peg_locs()]
 assembly = [lower, board, Pos(0, 0, h_lower + board_t) * upper]
 
-set_port(3939)
 show(*assembly, names=["Fuß 10 cm", "Brett", "Fuß 20 cm"], alphas=[1, 0.4, 1])
 os.makedirs(EXPORTS, exist_ok=True)
 for key, p in parts.items():

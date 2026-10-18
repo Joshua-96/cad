@@ -34,7 +34,7 @@ from build123d import (
     extrude,
     fillet,
 )
-from ocp_viewer import show, set_port
+from cadview import show
 
 from preview import report
 
@@ -201,13 +201,12 @@ assert diag <= bed - 5, "Leiste passt auch diagonal nicht aufs Bett"
 
 # --- Output -------------------------------------------------------------
 name = f"{NAME}_{n_pegs}"
-set_port(3939)
 # Viewer: montiert gezeigt (Platte oben unterm Brett, Düsen hängen nach unten)
 up = Rot(180, 0, 0)
 shelf = Pos(0, 0, 0.01) * Box(width + 120, 300, 18, align=(Align.CENTER, Align.CENTER, Align.MIN))
 show(up * part, *[up * m for m in mocks], up * shelf,
      names=["Halter"] + labels + ["Brett"],
-     alphas=[1] + [0.6] * n_pegs + [0.25])
+     alphas=[1] + [0.6] * n_pegs + [0.25], name=name)
 y_ext = Compound(mocks).bounding_box()
 print("Aufsätze: Luft", [round(g, 1) for g in gaps], "mm, reichen in y", round(y_ext.min.Y), "..", round(y_ext.max.Y),
       ", hängen", round(y_ext.max.Z), "mm unter dem Brett")

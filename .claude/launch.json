@@ -3,9 +3,10 @@
   "configurations": [
     {
       "name": "viewer",
-      "runtimeExecutable": "C:\\Users\\joshu\\cad\\.venv\\Scripts\\python.exe",
-      "runtimeArgs": ["C:\\Users\\joshu\\cad\\serve.py"],
-      "port": 8765
+      "runtimeExecutable": "C:\Users\joshu\cad\.venv\Scripts\python.exe",
+      "runtimeArgs": ["-m", "cadview"],
+      "port": 8765,
+      "autoPort": false
     }
   ]
 }
