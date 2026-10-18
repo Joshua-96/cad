@@ -3,6 +3,7 @@
 
 # CAD
 build123d==0.12.0
+bd_warehouse==0.4.0
 
 # viewer: python -m cadview (http://127.0.0.1:8765); tessellation by ocp-viewer-core / ocp-tessellate
 # (ocp-tessellate 3.5.x pairs with three-cad-viewer 5.0.x in viewer/package.json)

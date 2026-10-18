@@ -6,6 +6,7 @@ import "three-cad-viewer/css";
 import "./style.css";
 import { parseTcv, type BBox, type TcvDoc } from "./tcv";
 import { VIEWS, renderOptions, viewerOptions, type ViewName } from "./options";
+import { initIso } from "./iso";
 
 interface ModelEntry {
   id: string;
@@ -83,11 +84,14 @@ function mb(n: number) {
   return n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1e3))} kB`;
 }
 
+/** Projects starting with "_" (e.g. _iso, the ISO explorer's parts) are not listed and never followed. */
+const listed = (m: { project: string }) => !m.project.startsWith("_");
+
 function renderList() {
   const q = searchEl.value.trim().toLowerCase();
   const groups = new Map<string, ModelEntry[]>();
   for (const m of models) {
-    if (q && !m.id.toLowerCase().includes(q)) continue;
+    if (!listed(m) || (q && !m.id.toLowerCase().includes(q))) continue;
     if (!groups.has(m.project)) groups.set(m.project, []);
     groups.get(m.project)!.push(m);
   }
@@ -369,7 +373,7 @@ async function refreshList() {
 }
 
 function newest() {
-  return models.reduce<ModelEntry | null>((a, m) => (!a || m.mtime > a.mtime ? m : a), null);
+  return models.filter(listed).reduce<ModelEntry | null>((a, m) => (!a || m.mtime > a.mtime ? m : a), null);
 }
 
 async function openModel(id: string) {
@@ -398,7 +402,7 @@ function onModelEvent(ev: ModelEntry & { change: "written" | "deleted" }) {
     if (current?.id === ev.id) setMessage(`${ev.id} wurde gelöscht (Anzeige ist der letzte Stand)`, "info");
   } else {
     models = [...models.filter((m) => m.id !== ev.id), ev];
-    if (current?.id === ev.id || (follow && ev.id !== current?.id) || (!current && pinned === ev.id)) {
+    if (current?.id === ev.id || (follow && ev.id !== current?.id && listed(ev)) || (!current && pinned === ev.id)) {
       void load(ev.id);
     }
   }
@@ -576,6 +580,8 @@ const cad = {
   },
   screenshot,
   download: downloadPng,
+  /** ISO explorer: cad.iso.catalog(), cad.iso.show({cls, type, size, length?, thread?}), cad.iso.current() */
+  iso: null as unknown as ReturnType<typeof initIso>,
 };
 
 declare global {
@@ -588,6 +594,36 @@ window.cad = cad;
 Object.defineProperty(window, "tcv", { get: () => viewer, configurable: true });
 
 // ---------------------------------------------------------------- boot
+
+// ---------------------------------------------------------------- tabs: models | ISO parts
+
+const iso = initIso($<HTMLElement>("#pane-iso"), { open: openModel, message: setMessage });
+cad.iso = iso;
+
+function setTab(tab: string) {
+  if (tab !== "iso") tab = "models";
+  for (const b of document.querySelectorAll<HTMLButtonElement>(".tabs button")) {
+    b.classList.toggle("active", b.dataset.tab === tab);
+  }
+  $<HTMLElement>("#pane-models").hidden = tab !== "models";
+  $<HTMLElement>("#pane-iso").hidden = tab !== "iso";
+  if (tab === "iso") void iso.load();
+  try {
+    localStorage.setItem("cadview.tab", tab);
+  } catch {
+    /* storage unavailable */
+  }
+}
+for (const b of document.querySelectorAll<HTMLButtonElement>(".tabs button")) {
+  b.addEventListener("click", () => setTab(b.dataset.tab!));
+}
+let savedTab = "models";
+try {
+  savedTab = localStorage.getItem("cadview.tab") ?? "models";
+} catch {
+  /* storage unavailable */
+}
+setTab(params.get("tab") ?? savedTab);
 
 followEl.addEventListener("change", () => void setFollow(followEl.checked));
 searchEl.addEventListener("input", renderList);

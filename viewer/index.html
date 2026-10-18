@@ -12,9 +12,16 @@
         <button id="collapse" title="Liste ein-/ausblenden">☰</button>
         <span class="brand">cadview</span>
       </header>
-      <label class="follow"><input type="checkbox" id="follow" /> Neuestem Modell folgen</label>
-      <input id="search" type="search" placeholder="Suchen …" autocomplete="off" />
-      <nav id="models"></nav>
+      <div class="tabs">
+        <button id="tab-models" data-tab="models">Modelle</button>
+        <button id="tab-iso" data-tab="iso" title="Metrische Normteile: Schrauben, Muttern, Scheiben, Einsätze, Lager">ISO-Teile</button>
+      </div>
+      <section id="pane-models" class="pane">
+        <label class="follow"><input type="checkbox" id="follow" /> Neuestem Modell folgen</label>
+        <input id="search" type="search" placeholder="Suchen …" autocomplete="off" />
+        <nav id="models"></nav>
+      </section>
+      <section id="pane-iso" class="pane" hidden></section>
       <footer>
         <div id="modelinfo"></div>
         <button id="png" title="Ansicht als PNG speichern">PNG speichern</button>

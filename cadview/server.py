@@ -9,7 +9,7 @@ from collections import OrderedDict
 import watchfiles
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
+from starlette.responses import FileResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
@@ -152,6 +152,44 @@ async def events(request):
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+def _iso_spec(src):
+    spec = {k: src.get(k) for k in ("cls", "type", "size", "length")}
+    if spec["length"] not in (None, ""):
+        spec["length"] = float(spec["length"])
+    spec["thread"] = str(src.get("thread", "")).lower() in ("1", "true", "yes")
+    return spec
+
+
+async def _iso_call(fn, *args):
+    from . import iso
+
+    try:
+        return await run_in_threadpool(getattr(iso, fn), *args)
+    except ValueError as e:
+        return PlainTextResponse(str(e), status_code=400)
+    except Exception as e:                          # OCC failures for single sizes of the library
+        return PlainTextResponse(f"{type(e).__name__}: {e}", status_code=500)
+
+
+async def iso_catalog(request):
+    res = await _iso_call("catalog")
+    return res if isinstance(res, Response) else JSONResponse(res)
+
+
+async def iso_make(request):
+    res = await _iso_call("make", _iso_spec(await request.json()))
+    return res if isinstance(res, Response) else JSONResponse(res)
+
+
+async def iso_export(request):
+    q = request.query_params
+    res = await _iso_call("export", _iso_spec(q), q.get("fmt", "step"))
+    if isinstance(res, Response):
+        return res
+    path, filename = res
+    return FileResponse(path, filename=filename, media_type="application/octet-stream")
+
+
 def _watch_filter(change, path):
     return path.endswith(SUFFIX) and not os.path.basename(path).startswith(".")
 
@@ -202,6 +240,9 @@ def create_app():
         Route("/api/models", list_models),
         Route("/api/models/{project}/{part}", get_model),
         Route("/api/events", events),
+        Route("/api/iso/catalog", iso_catalog),
+        Route("/api/iso/make", iso_make, methods=["POST"]),
+        Route("/api/iso/export", iso_export),
     ]
     if os.path.isdir(DIST):
         routes.append(Mount("/", Static(directory=DIST, html=True)))
