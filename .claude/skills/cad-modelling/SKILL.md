@@ -26,7 +26,7 @@ The user describes parts; you write build123d scripts, show them in the user's l
   New part → new project folder (or the existing project it belongs to). Never put scripts, exports or renders into the root. Helpers that are useful beyond one project go into the root as a module and get a line under "Helpers" below.
 - **Git repo** (branch `main`, no remote). `.gitignore` excludes `.venv`, `exports\`, `renders\` and `data\`. Only code and inputs that can't be rebuilt are versioned. So anything a script *reads* that isn't generated or downloaded belongs in `templates\` (or next to the script), never in `exports\`. For downloads, write the source URLs into `data\README.md`. Commit at the end of a finished piece of work. Don't push unless the user asks.
 - Python: `C:\Users\joshu\cad\.venv\Scripts\python.exe` (venv on Python 3.10 — `py -3.12` is broken on this machine, don't use it)
-- Packages: `build123d`, `ocp_viewer` (standalone viewer), `pyvista` (offscreen renders)
+- Packages: pinned in `C:\Users\joshu\cad\requirements.txt`, mainly `build123d`, `ocp_viewer` (standalone viewer) and `pyvista` (offscreen renders). When you install a new package for a script, add it there with its exact version (`pip freeze`).
 - Shared modules are importable from any project because `.venv\Lib\site-packages\cad_shared.pth` contains `C:\Users\joshu\cad`.
 - Helpers: `C:\Users\joshu\cad\render.py` → `render(part, name)` writes to the `renders\` folder next to the running script, and `report(part)`. `C:\Users\joshu\cad\bambu_slice.py` slices for the Bambu printer (see below).
 - Scripts build paths from their own location (`os.path.dirname(os.path.abspath(__file__))` + `exports` / `data`), never relative to the current directory. That way they run from anywhere. To use another project's output, reference it explicitly, e.g. `..\fugenduese\exports\fugenduese.step`.
@@ -34,7 +34,7 @@ The user describes parts; you write build123d scripts, show them in the user's l
 If the folder or venv is missing, recreate it:
 ```powershell
 & C:\Users\joshu\AppData\Local\Programs\Python\Python310\python.exe -m venv C:\Users\joshu\cad\.venv
-C:\Users\joshu\cad\.venv\Scripts\python.exe -m pip install build123d ocp_viewer pyvista
+C:\Users\joshu\cad\.venv\Scripts\python.exe -m pip install -r C:\Users\joshu\cad\requirements.txt
 Set-Content C:\Users\joshu\cad\.venv\Lib\site-packages\cad_shared.pth 'C:\Users\joshu\cad'
 ```
 
