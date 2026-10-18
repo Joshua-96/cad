@@ -90,6 +90,13 @@ edge_r = 5
 screw_d = 4.5           # 4-mm-Spanplattenschraube, Senkkopf
 screw_head_d = 9
 
+# Montage (nur Ansicht/Prüfung): Regalbrett und Senkkopf-Spanplattenschrauben 4 mm (DIN 7505 / Spax, 90° Senkung)
+board_t = 18            # Brettdicke
+screw_nom, screw_head = 4.0, 8.0
+screw_lengths = [12, 16, 20, 25, 30, 35, 40]  # handelsübliche Längen (inkl. Kopf)
+screw_min_rest = 3      # so viel Brett bleibt über der Schraubenspitze mindestens stehen
+driver_r = 4            # Schraubendreher/Bit-Halter Ø8 muss senkrecht an den Schraubenkopf kommen
+
 # Mock Bodendüse (nur für die Kollisionsprüfung), grob aus Foto 4 mit Zollstock, ab Öffnungskante gemessen.
 # Liegt wie im Foto: Breite quer zur Tastenrichtung, Sohle auf der Nasenseite (+Y).
 bd_sock_r, bd_sock_len = 23, 77     # Anschlussrohr Ø46
@@ -199,14 +206,61 @@ diag = (width + plate_d - 4 * edge_r) / 2 ** 0.5 + 2 * edge_r
 print(f"Bett: gerade {'passt' if width <= bed else 'zu lang'}, diagonal {diag:.0f} von {bed} mm")
 assert diag <= bed - 5, "Leiste passt auch diagonal nicht aufs Bett"
 
+# Brett liegt auf der Plattenrückseite (Druckkoordinaten z < -plate_t); Schrauben kommen von der Zapfenseite,
+# Kopf versenkt in der Platte, Spitze im Brett
+shelf = Pos(0, 0, -plate_t - 0.01) * Box(width + 120, 300, board_t, align=(Align.CENTER, Align.CENTER, Align.MAX))
+screw_len = max(n for n in screw_lengths if n <= plate_t + board_t - screw_min_rest)
+
+
+def make_screw() -> Part:
+    """Senkkopfschraube, Kopfoberseite bei z=0, Schaft nach -z."""
+    head_h = (screw_head - screw_nom) / 2  # 90°-Senkkopf
+    tip = 3
+    s = Pos(0, 0, -head_h) * Cone(screw_nom / 2, screw_head / 2, head_h, align=(Align.CENTER, Align.CENTER, Align.MIN))
+    shank = Cylinder(screw_nom / 2, screw_len - tip - head_h, align=(Align.CENTER, Align.CENTER, Align.MIN))
+    s += Pos(0, 0, -screw_len + tip) * shank
+    s += Pos(0, 0, -screw_len) * Cone(0.3, screw_nom / 2, tip, align=(Align.CENTER, Align.CENTER, Align.MIN))
+    return s
+
+
+# Kopf sitzt in der Senkung: so tief, wie die Senkung bei Ø screw_head ist
+cs_slope = (screw_head_d / 2 + 0.3 - screw_d / 2) / (cs_depth + 0.3)
+head_z = 0.01 - (screw_head_d / 2 + 0.3 - screw_head / 2) / cs_slope
+screws = [Pos(x, 0, head_z) * make_screw() for x in screw_xs]
+for i, sc in enumerate(screws):
+    v = (part & sc).volume
+    assert v < 1e-3, f"Schraube {i + 1} klemmt im Loch: {v:.2f} mm^3"
+    assert (sc & shelf).volume > 0, f"Schraube {i + 1} greift nicht ins Brett"
+rest = board_t - (screw_len - plate_t + head_z)
+assert rest >= screw_min_rest, f"Schraube schaut zu weit durchs Brett: Rest {rest:.1f} mm"
+
+
+def driver_free(x, r):
+    """Zugang: senkrechter Zylinder über dem Kopf bis über die Zapfenspitzen ist frei."""
+    shaft = Cylinder(r, L + 30, align=(Align.CENTER, Align.CENTER, Align.MIN))
+    return (part & (Pos(x, 0, head_z + 0.5) * shaft)).volume < 1e-3
+
+
+blocked = [round(x, 1) for x in screw_xs if not driver_free(x, driver_r)]
+assert not blocked, f"Schraubendreher Ø{2 * driver_r} kommt nicht an die Schrauben bei x={blocked}"
+free_r = []
+for x in screw_xs:
+    r = driver_r
+    while r < 30 and driver_free(x, r + 0.5):
+        r += 0.5
+    free_r.append(r)
+in_board = screw_len - plate_t + head_z
+print(f"Schrauben: {len(screws)}x Senkkopf {screw_nom:g} x {screw_len} mm, {in_board:.1f} mm im Brett, "
+      f"{rest:.1f} mm Brett bleiben stehen; Platz für Schraubendreher bis Ø{2 * min(free_r):g} mm")
+
 # --- Output -------------------------------------------------------------
 name = f"{NAME}_{n_pegs}"
-# Viewer: montiert gezeigt (Platte oben unterm Brett, Düsen hängen nach unten)
+# Viewer: montiert gezeigt (Brett oben, Platte darunter, Düsen hängen nach unten)
 up = Rot(180, 0, 0)
-shelf = Pos(0, 0, 0.01) * Box(width + 120, 300, 18, align=(Align.CENTER, Align.CENTER, Align.MIN))
-show(up * part, *[up * m for m in mocks], up * shelf,
-     names=["Halter"] + labels + ["Brett"],
-     alphas=[1] + [0.6] * n_pegs + [0.25], name=name)
+show(up * part, *[up * m for m in mocks], up * shelf, *[up * sc for sc in screws],
+     names=["Halter"] + labels + ["Brett"] + [f"Schraube {i + 1}" for i in range(len(screws))],
+     colors=[None] + ["#9aa5b1"] * n_pegs + ["#c8a27a"] + ["#c0c0c0"] * len(screws),
+     alphas=[1] + [0.6] * n_pegs + [0.35] + [1] * len(screws), name=name)
 y_ext = Compound(mocks).bounding_box()
 print("Aufsätze: Luft", [round(g, 1) for g in gaps], "mm, reichen in y", round(y_ext.min.Y), "..", round(y_ext.max.Y),
       ", hängen", round(y_ext.max.Z), "mm unter dem Brett")
