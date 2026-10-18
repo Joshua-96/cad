@@ -1,0 +1,15 @@
+# Python
+.venv/
+__pycache__/
+
+# generated output and downloaded data (rebuild with the project scripts)
+projects/*/exports/
+projects/*/renders/
+projects/*/data/*
+!projects/*/data/README.md
+
+# Blender backups
+*.blend1
+
+# local Claude Code settings
+.claude/settings.local.json
