@@ -3,7 +3,7 @@
   "configurations": [
     {
       "name": "viewer",
-      "runtimeExecutable": "C:\Users\joshu\cad\.venv\Scripts\python.exe",
+      "runtimeExecutable": "C:\\Users\\joshu\\cad\\.venv\\Scripts\\python.exe",
       "runtimeArgs": ["-m", "cadview"],
       "port": 8765,
       "autoPort": false
