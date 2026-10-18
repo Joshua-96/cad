@@ -34,8 +34,9 @@ from build123d import (
     make_face,
     revolve,
 )
+from ocp_viewer import show, set_port
 
-from preview import preview, report
+from preview import report
 
 NAME = os.path.splitext(os.path.basename(__file__))[0]
 EXPORTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exports")
@@ -153,8 +154,9 @@ pad_shell = (Cylinder(ro + pad_h, total_len, align=(Align.CENTER, Align.CENTER, 
 part += pad_shell & prism(slots=[(btn_w - 2, btn_z0 + 1, btn_z1 - 1)])
 
 # --- Output -------------------------------------------------------------
+set_port(3939)
+show(part)
 report(part)
-preview(part, NAME)
 os.makedirs(EXPORTS, exist_ok=True)
 export_step(part, f"{EXPORTS}/{NAME}.step")
 export_stl(part, f"{EXPORTS}/{NAME}.stl")

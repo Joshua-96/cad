@@ -1,14 +1,14 @@
-"""Browser preview of the whole world map (replaces the Blender scene): land pieces coloured by height band
-(= AMS slot), ocean plates, black borders / lettering / graticule as decals on the surface.
+"""Show the whole world map in ocp_viewer (http://127.0.0.1:3939/viewer): land coloured by height band
+(= AMS slot), lakes, ocean plates, black borders / lettering / graticule as decals on the surface.
 
-python preview_world_map.py   ->  exports/world_map.glb, open the printed viewer URL
+python preview_world_map.py   (needs exports/pieces.npz + bands.json from world_map.py)
 """
 import json
 import os
 
 import numpy as np
 
-from preview import preview
+from preview import show_mesh
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "exports")
@@ -17,33 +17,34 @@ BLACK = "#161616"                              # slot 4: borders, cut lines, gra
 OCEAN = "#1E4A73"
 LAKE = "#3A7CC0"                               # lakes: painted by hand after printing
 DECAL_LIFT = 0.12                              # mm above the surface, preview only
-
-
-def rgb(h):
-    return np.array([int(h[i:i + 2], 16) for i in (1, 3, 5)], np.float32) / 255
+GROUPS = [("Tiefland", FILAMENT[0]), ("Gebirge", FILAMENT[1]), ("Hochgebirge", FILAMENT[2]), ("Seen", LAKE),
+          ("Meer", OCEAN), ("Schwarz", BLACK)]
 
 
 def main():
     band_z = json.load(open(os.path.join(OUT, "bands.json")))["band_z"]
     data = np.load(os.path.join(OUT, "pieces.npz"))
     labels = json.loads(str(data["labels"]))
-    items, decal_v, decal_f, n = [], [], [], 0
-    for key, label in labels.items():
+    meshes = [([], []) for _ in GROUPS]           # per colour group: vertex blocks, face blocks
+    decal_v, decal_f = [], []
+    for key in labels:
         v, f, flag = data[f"{key}_v"], data[f"{key}_f"], data[f"{key}_black"]
         if key.startswith("L"):
-            band = np.searchsorted(band_z, v[f, 2].mean(axis=1))      # face height -> slot 1..3
-            col = np.array([rgb(c) for c in FILAMENT])[band]
-            col[flag == 2] = rgb(LAKE)
+            group = np.searchsorted(band_z, v[f, 2].mean(axis=1))      # face height -> slot 1..3
+            group[flag == 2] = 3
         else:
-            col = np.tile(rgb(OCEAN), (len(f), 1))
-        col[flag == 1] = rgb(BLACK)
-        items.append((f"{key} {label}", (v, f), col))
+            group = np.full(len(f), 4)
+        group[flag == 1] = 5
+        for g in np.unique(group):
+            vs, fs = meshes[g]
+            fs.append(f[group == g] + sum(len(x) for x in vs))
+            vs.append(v)
         if f"{key}_dv" in data:
+            decal_f.append(data[f"{key}_df"] + sum(len(x) for x in decal_v))
             decal_v.append(data[f"{key}_dv"] + np.float32([0, 0, DECAL_LIFT]))
-            decal_f.append(data[f"{key}_df"] + n)
-            n += len(decal_v[-1])
-    items.append(("Linien und Schrift", (np.vstack(decal_v), np.vstack(decal_f)), BLACK))
-    preview(items, "world_map", out_dir=OUT, smooth=True)
+    items = [(name, np.vstack(vs), np.vstack(fs), colour) for (name, colour), (vs, fs) in zip(GROUPS, meshes) if fs]
+    items.append(("Linien und Schrift", np.vstack(decal_v), np.vstack(decal_f), BLACK))
+    show_mesh(items, name="Weltkarte", smooth=True)
 
 
 if __name__ == "__main__":
