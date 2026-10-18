@@ -1,9 +1,17 @@
 # Python 3.10 venv:  .venv\Scripts\python.exe -m pip install -r requirements.txt
 # Not from pip: Bambu Studio (bambu_slice.py).
 
-# CAD, viewer (python -m ocp_viewer --port 3939 --control orbit --up Z --grid_xy --axes0)
+# CAD
 build123d==0.12.0
-ocp_viewer==1.1.3
+
+# viewer: python -m cadview (http://127.0.0.1:8765); tessellation by ocp-viewer-core / ocp-tessellate
+# (ocp-tessellate 3.5.x pairs with three-cad-viewer 5.0.x in viewer/package.json)
+ocp-viewer-core==1.0.13
+ocp-tessellate==3.5.3
+starlette==1.7.0
+uvicorn==0.54.0
+watchfiles==1.3.0
+playwright==1.64.0    # python -m cadview.shot, drives the installed Edge (no playwright browser download)
 
 # geometry, data, plots
 numpy==2.2.6

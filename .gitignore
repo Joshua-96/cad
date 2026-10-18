@@ -13,3 +13,6 @@ projects/*/data/*
 
 # local Claude Code settings
 .claude/settings.local.json
+
+# viewer app dependencies (dist/ is committed)
+viewer/node_modules/
