@@ -36,7 +36,7 @@ from build123d import (
 )
 from ocp_viewer import show, set_port
 
-from render import render, report
+from preview import preview, report
 
 NAME = os.path.splitext(os.path.basename(__file__))[0]
 EXPORTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exports")
@@ -211,9 +211,10 @@ show(up * part, *[up * m for m in mocks], up * shelf,
 y_ext = Compound(mocks).bounding_box()
 print("Aufsätze: Luft", [round(g, 1) for g in gaps], "mm, reichen in y", round(y_ext.min.Y), "..", round(y_ext.max.Y),
       ", hängen", round(y_ext.max.Z), "mm unter dem Brett")
-render(Compound([part] + mocks), f"{NAME}_{n_pegs}_montage")
+preview([("Halter", part)] + [(lab, m, "#9aa5b1", 0.6) for lab, m in zip(labels, mocks)],
+        f"{NAME}_{n_pegs}_montage")
 report(part)
-render(part, name)
+preview(part, name)
 os.makedirs(EXPORTS, exist_ok=True)
 export_step(part, f"{EXPORTS}/{name}.step")
 export_stl(part, f"{EXPORTS}/{name}.stl")

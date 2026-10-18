@@ -1,6 +1,6 @@
 ---
 name: cad-modelling
-description: Design 3D CAD parts with build123d (Python) in C:\Users\joshu\cad — push them live to the user's browser viewer (ocp_viewer, port 3939), render PNG previews Claude inspects itself, and export STEP/STL. Use whenever the user wants to model, design, modify, or export a 3D part, enclosure, bracket, mount, case, gear, or anything for 3D printing or CNC, or says "CAD", "3D model", "STL", "STEP".
+description: Design 3D CAD parts with build123d (Python) in C:\Users\joshu\cad — push them live to the user's browser viewer (ocp_viewer, port 3939), write GLB previews for the three.js viewer.html that Claude inspects itself in the browser pane, and export STEP/STL. Use whenever the user wants to model, design, modify, or export a 3D part, enclosure, bracket, mount, case, gear, or anything for 3D printing or CNC, or says "CAD", "3D model", "STL", "STEP".
 ---
 
 # CAD modelling with build123d
@@ -12,7 +12,8 @@ The user describes parts; you write build123d scripts, show them in the user's l
 - Root folder: `C:\Users\joshu\cad`. **One folder per project**; the root holds only shared code:
   ```
   cad\
-    render.py, bambu_slice.py, …     shared modules (importable from every project)
+    preview.py, bambu_slice.py, …    shared modules (importable from every project)
+    viewer.html                       three.js viewer for the GLB previews (served on port 8765)
     .venv\, .flake8
     .claude\skills\cad-modelling\     this skill (project skill): SKILL.md, bambu.md, template.py
     projects\
@@ -20,15 +21,15 @@ The user describes parts; you write build123d scripts, show them in the user's l
         <part>.py, …                  the project's scripts (several parts / steps per project are fine)
         data\                         downloaded input data (not in git) + README.md with the download sources
         templates\                    hand-made / non-reproducible inputs (e.g. Bambu project_settings.config)
-        exports\                      STEP / STL / 3MF / sliced files, intermediate results (not in git)
-        renders\                      PNG previews (not in git)
+        exports\                      STEP / STL / 3MF / GLB previews / sliced files, intermediate results (not in git)
+        renders\                      images for the user, e.g. assembly plans (not in git)
   ```
-  New part → new project folder (or the existing project it belongs to). Never put scripts, exports or renders into the root. Helpers that are useful beyond one project go into the root as a module and get a line under "Helpers" below.
+  New part → new project folder (or the existing project it belongs to). Never put scripts or exports into the root. Helpers that are useful beyond one project go into the root as a module and get a line under "Helpers" below.
 - **Git repo** (branch `main`, no remote). `.gitignore` excludes `.venv`, `exports\`, `renders\` and `data\`. Only code and inputs that can't be rebuilt are versioned. So anything a script *reads* that isn't generated or downloaded belongs in `templates\` (or next to the script), never in `exports\`. For downloads, write the source URLs into `data\README.md`. Commit at the end of a finished piece of work. Don't push unless the user asks.
 - Python: `C:\Users\joshu\cad\.venv\Scripts\python.exe` (venv on Python 3.10 — `py -3.12` is broken on this machine, don't use it)
-- Packages: pinned in `C:\Users\joshu\cad\requirements.txt`, mainly `build123d`, `ocp_viewer` (standalone viewer) and `pyvista` (offscreen renders). When you install a new package for a script, add it there with its exact version (`pip freeze`).
+- Packages: pinned in `C:\Users\joshu\cad\requirements.txt`, mainly `build123d` and `ocp_viewer` (live viewer). No render packages: previews are GLB + three.js from the CDN. When you install a new package for a script, add it there with its exact version (`pip freeze`).
 - Shared modules are importable from any project because `.venv\Lib\site-packages\cad_shared.pth` contains `C:\Users\joshu\cad`.
-- Helpers: `C:\Users\joshu\cad\render.py` → `render(part, name)` writes to the `renders\` folder next to the running script, and `report(part)`. `C:\Users\joshu\cad\bambu_slice.py` slices for the Bambu printer (see below).
+- Helpers: `C:\Users\joshu\cad\preview.py` → `preview(objs, name)` writes `exports\<name>.glb` next to the running script and prints the viewer URL; `report(part)` prints validity/size/volume. `objs` is a part, or a list of parts / `(name, part_or_(v, f), colour, alpha)` tuples; for big numpy meshes pass an N×3 array of per-face sRGB colours as colour. `C:\Users\joshu\cad\bambu_slice.py` slices for the Bambu printer (see below).
 - Scripts build paths from their own location (`os.path.dirname(os.path.abspath(__file__))` + `exports` / `data`), never relative to the current directory. That way they run from anywhere. To use another project's output, reference it explicitly, e.g. `..\fugenduese\exports\fugenduese.step`.
 
 If the folder or venv is missing, recreate it:
@@ -40,20 +41,27 @@ Set-Content C:\Users\joshu\cad\.venv\Lib\site-packages\cad_shared.pth 'C:\Users\
 
 ## Workflow
 
-1. **Ensure the viewer is running.** Check `Get-NetTCPConnection -LocalPort 3939 -State Listen`. If nothing is listening, start it with the PowerShell tool, `run_in_background: true`, `timeout: 7200000`:
-   `C:\Users\joshu\cad\.venv\Scripts\python.exe -m ocp_viewer --port 3939`
-   and tell the user to open/refresh http://127.0.0.1:3939/viewer. Background tasks die after their timeout (max 2 h) — if it gets killed, restart it and mention that the user can run it in their own terminal to keep it up indefinitely.
+1. **Ensure the viewers are running.**
+   - Preview server for `viewer.html`: `preview_start` with the launch config `viewer` (`C:\Users\joshu\cad\.claude\launch.json`, port 8765). It serves `C:\Users\joshu\cad`. The page reloads by itself when the GLB is rewritten.
+   - Live viewer (ocp_viewer): Check `Get-NetTCPConnection -LocalPort 3939 -State Listen`. If nothing is listening, start it with the PowerShell tool, `run_in_background: true`, `timeout: 7200000`:
+     `C:\Users\joshu\cad\.venv\Scripts\python.exe -m ocp_viewer --port 3939`
+     and tell the user to open/refresh http://127.0.0.1:3939/viewer. Background tasks die after their timeout (max 2 h) — if it gets killed, restart it and mention that the user can run it in their own terminal to keep it up indefinitely.
 2. **Clarify only what you can't default.** Key dimensions, purpose (3D print vs. CNC), mating parts/hardware (e.g. M3 screws, a specific PCB). Pick sensible defaults for the rest and state them.
 3. **Write the script** as `C:\Users\joshu\cad\projects\<project>\<part_name>.py` from `template.py` in this skill folder. All dimensions as named parameters at the top, in mm. Import every build123d name explicitly (no `import *`) — the user lints with flake8 (max-line-length 120, config `C:\Users\joshu\cad\.flake8`); run `.\.venv\Scripts\python.exe -m flake8 .` before reporting.
-4. **Run it** from `C:\Users\joshu\cad`: `.\.venv\Scripts\python.exe projects\<project>\<part_name>.py`. The script pushes to the viewer, prints `report`, writes `projects\<project>\renders\<part_name>.png`, and exports STEP + STL to `projects\<project>\exports\`.
+4. **Run it** from `C:\Users\joshu\cad`: `.\.venv\Scripts\python.exe projects\<project>\<part_name>.py`. The script pushes to the live viewer, prints `report`, writes `projects\<project>\exports\<part_name>.glb` (prints the viewer URL), and exports STEP + STL there too.
 5. **Verify — always, after every change:**
    - Read `report` output: `valid=True`, expected solid count (usually 1), bounding size matches intent.
-   - **Read the PNG** `C:\Users\joshu\cad\projects\<project>\renders\<part_name>.png` with the Read tool and actually check the features: holes present and through, fillets where intended, nothing missing/floating/inverted.
+   - **Look at it in the browser pane.** Navigate to `http://localhost:8765/viewer.html?f=projects/<project>/exports/<part_name>.glb&view=grid`, run `await window.viewer.ready` with javascript_tool (it returns size, min/max and part names), then take a screenshot. One screenshot shows iso, front, top and right. Batch these three steps with browser_batch. Actually check the features: holes present and through, fillets where intended, nothing missing/floating/inverted.
    - For specific features you can't confirm visually, measure in code (positions of holes, wall thickness, distances) rather than guessing.
    - Fix problems before reporting to the user. Never claim a feature exists that you haven't verified.
 6. **Report briefly**: what changed, key dimensions, anything you couldn't verify. Then iterate on feedback by editing parameters/features in place.
 
-For extra views (close-up, section, other angle), render ad hoc in a one-off script: e.g. `part.split(Plane.XZ)` for a cross-section, then `render(section, "<name>_section")`.
+Extra views via the page's JS API (javascript_tool), then a screenshot:
+- `viewer.setClip('y', 0.4)`: section at 40 % of the Y extent. Cut surfaces show in red. `setClip('')` turns it off. In grid mode the front view (for y), right view (for x) and top view (for z) look straight at the cut.
+- `viewer.focus([x, y, z], dist)`: close-up of a point in mm. `viewer.setView('iso'|'front'|'top'|'right'|'grid')`.
+- `viewer.show(['Halter'])` shows only parts whose name contains the text, `viewer.show()` shows all. `viewer.edges(false)` hides the edges. Edges are off by default above 300k triangles.
+
+For a photoreal image (e.g. how a print looks on the wall), Blender 5.2 is installed. Run it headless with `blender --background --python script.py`. EEVEE renders black there, so use Cycles on the CPU, and turn denoising off for big scenes. Only reach for it when the user asks for that kind of image.
 
 ## Printing on the user's Bambu printer / multicolour
 

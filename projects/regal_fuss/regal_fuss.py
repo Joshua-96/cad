@@ -28,7 +28,7 @@ from build123d import (
 )
 from ocp_viewer import show, set_port
 
-from render import render, report
+from preview import preview, report
 
 NAME = os.path.splitext(os.path.basename(__file__))[0]
 EXPORTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exports")
@@ -125,6 +125,6 @@ os.makedirs(EXPORTS, exist_ok=True)
 for key, p in parts.items():
     print(key)
     report(p)
-    render(p, f"{NAME}_{key}")
+    preview(p, f"{NAME}_{key}")
     export_step(p, f"{EXPORTS}/{NAME}_{key}.step")
     export_stl(p, f"{EXPORTS}/{NAME}_{key}.stl")

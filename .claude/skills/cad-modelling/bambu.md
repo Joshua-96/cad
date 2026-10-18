@@ -93,11 +93,12 @@ with settings already applied, or needs more than one colour.
 - Prime tower: put it on a free spot with `wipe_tower_x/y`, which are lists with one entry per plate. Compute
   the spot from the real footprints (P2S bed 256 mm, keep clear of the front-left exclusion zone).
 
-## Blender preview (Blender 5.2, headless)
+## Previewing multicolour parts (viewer.html)
 
-- `blender --background --python script.py`.
-  - EEVEE renders black or crashes in background mode. Use Cycles on the CPU.
-  - On big scenes turn denoising off, because OIDN runs out of memory.
-- Use flat shading (`use_smooth` False) on decimated or thin-triangle meshes. Smooth shading gives artefacts.
+- The slicer does the colouring, so the preview has to reproduce it: give each face the sRGB colour of its slot
+  (`preview()` with an N×3 colour array). See `projects\world_map\preview_world_map.py`: colour by height band
+  = face mean z against `band_z`, black / lake faces from a per-face flag.
 - Show colour from slicer-only modifiers as decals: their top surface, lifted 0.1 mm or more above the part.
   Otherwise they disappear into rough surfaces.
+- The whole map, 1.5 M triangles and 65 MB of GLB, loads in under half a second. three.js handles meshes of
+  that size easily.

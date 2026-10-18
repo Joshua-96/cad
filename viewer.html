@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CAD Viewer</title>
+<style>
+  :root { --bg: #f3f4f6; --panel: rgba(255,255,255,.92); --text: #1f2933; --muted: #6b7280; --line: #d1d5db; --accent: #2563eb; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13px/1.4 system-ui, sans-serif; overflow: hidden; }
+  canvas { display: block; }
+  #bar { position: fixed; top: 8px; left: 8px; right: 8px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+         background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
+  #bar b { margin-right: 4px; }
+  #info { color: var(--muted); margin-right: auto; }
+  button, select { font: inherit; border: 1px solid var(--line); background: #fff; border-radius: 6px; padding: 3px 8px; cursor: pointer; }
+  button.on { border-color: var(--accent); color: var(--accent); }
+  input[type=range] { width: 160px; }
+  #parts { position: fixed; top: 96px; left: 8px; max-height: calc(100% - 76px); overflow: auto; background: var(--panel);
+           border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; min-width: 160px; }
+  #parts label { display: block; white-space: nowrap; }
+  #parts.hidden { display: none; }
+  .vlabel { position: fixed; color: var(--muted); font-size: 12px; pointer-events: none; }
+  #msg { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); pointer-events: none; }
+</style>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="bar">
+  <b id="name">CAD Viewer</b><span id="info"></span>
+  <button data-view="iso">Iso</button><button data-view="front">Vorne</button><button data-view="top">Oben</button>
+  <button data-view="right">Rechts</button><button data-view="grid">2×2</button>
+  <button id="edges">Kanten</button>
+  <select id="clipAxis"><option value="">Schnitt aus</option><option>x</option><option>y</option><option>z</option></select>
+  <input id="clipPos" type="range" min="0" max="1" step="0.001" value="0.5">
+  <button id="partsBtn">Teile</button>
+</div>
+<div id="parts" class="hidden"></div>
+<div id="msg">Lade …</div>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+
+const params = new URLSearchParams(location.search);
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.localClippingEnabled = true;
+renderer.setScissorTest(true);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xf3f4f6);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x8a8f99, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+scene.add(sun, sun.target);
+const model = new THREE.Group();
+scene.add(model);
+
+THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
+const persp = new THREE.PerspectiveCamera(35, 1, 0.1, 1e6);
+const ortho = { front: new THREE.OrthographicCamera(), top: new THREE.OrthographicCamera(), right: new THREE.OrthographicCamera() };
+const controls = new OrbitControls(persp, renderer.domElement);
+controls.enableDamping = false;
+controls.addEventListener("change", draw);
+
+const clipPlane = new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0);
+let box = new THREE.Box3(), size = new THREE.Vector3(), center = new THREE.Vector3();
+let mode = "iso", edgesOn = null, clipAxis = "", clipT = 0.5, parts = [];
+
+function material(src, hasColours) {
+  const m = new THREE.MeshStandardMaterial({
+    color: src.color, vertexColors: hasColours, roughness: 0.75, metalness: 0,
+    flatShading: true, side: THREE.DoubleSide, transparent: src.opacity < 1, opacity: src.opacity,
+    depthWrite: src.opacity >= 1, clippingPlanes: [clipPlane], clipShadows: true,
+  });
+  // back faces visible through a section: tint red so the cut surface stands out
+  m.onBeforeCompile = (sh) => {
+    sh.fragmentShader = sh.fragmentShader.replace("#include <color_fragment>",
+      "#include <color_fragment>\nif (!gl_FrontFacing) diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.85, 0.2, 0.2), 0.65);");
+  };
+  return m;
+}
+
+function setModel(gltf, label, keepView = false) {
+  model.clear();
+  parts = [];
+  let tris = 0;
+  gltf.scene.traverse((o) => {
+    if (!o.isMesh) return;
+    const g = o.geometry;
+    const n = (g.index ? g.index.count : g.attributes.position.count) / 3;
+    tris += n;
+    const mesh = new THREE.Mesh(g, material(o.material, !!g.attributes.color));
+    mesh.name = o.material.name || o.name || `Teil ${parts.length + 1}`;   // node names get sanitised
+    mesh.userData.tris = n;
+    mesh.applyMatrix4(o.matrixWorld);
+    model.add(mesh);
+    parts.push(mesh);
+  });
+  box.setFromObject(model);
+  box.getSize(size); box.getCenter(center);
+  if (edgesOn === null) edgesOn = params.get("edges") ? params.get("edges") === "1" : tris < 300000;
+  buildEdges();
+  document.getElementById("name").textContent = label;
+  document.getElementById("info").textContent =
+    `${size.x.toFixed(1)} × ${size.y.toFixed(1)} × ${size.z.toFixed(1)} mm · ${parts.length} Teile · ${Math.round(tris).toLocaleString("de")} Dreiecke`;
+  const list = document.getElementById("parts");
+  list.innerHTML = '<label><input type="checkbox" checked id="allParts"> <i>alle</i></label>' +
+    parts.map((p, i) => `<label><input type="checkbox" checked data-i="${i}"> ${p.name}</label>`).join("");
+  list.querySelectorAll("input[data-i]").forEach((cb) => cb.onchange = () => { parts[cb.dataset.i].visible = cb.checked; draw(); });
+  document.getElementById("allParts").onchange = (e) => {
+    parts.forEach((p) => p.visible = e.target.checked);
+    list.querySelectorAll("input[data-i]").forEach((cb) => cb.checked = e.target.checked); draw();
+  };
+  document.getElementById("msg").textContent = "";
+  if (keepView) draw(); else setView(params.get("view") || "iso");
+  setClip(clipAxis, clipT);
+}
+
+function buildEdges() {
+  for (const p of parts) {
+    if (p.userData.edges) { p.remove(p.userData.edges); p.userData.edges.geometry.dispose(); p.userData.edges = null; }
+    if (edgesOn && p.userData.tris < 300000) {
+      const e = new THREE.LineSegments(new THREE.EdgesGeometry(p.geometry, 30),
+        new THREE.LineBasicMaterial({ color: 0x111111, clippingPlanes: [clipPlane] }));
+      p.add(e); p.userData.edges = e;
+    }
+  }
+  document.getElementById("edges").classList.toggle("on", !!edgesOn);
+}
+
+function fitOrtho(cam, dir, aspect) {
+  const d = Math.max(size.x, size.y, size.z) * 2 + 10;
+  const w = { front: [size.x, size.z], top: [size.x, size.y], right: [size.y, size.z] }[dir];
+  const half = Math.max(w[0] / aspect, w[1]) * 0.58 + 1;
+  Object.assign(cam, { left: -half * aspect, right: half * aspect, top: half, bottom: -half, near: 0.1, far: d * 4 });
+  const off = { front: [0, -d, 0], top: [0, 0, d], right: [d, 0, 0] }[dir];
+  cam.position.set(center.x + off[0], center.y + off[1], center.z + off[2]);
+  cam.up.set(0, dir === "top" ? 1 : 0, dir === "top" ? 0 : 1);
+  cam.lookAt(center);
+  cam.updateProjectionMatrix();
+}
+
+function isoCamera(aspect) {
+  // distance at which all 8 bounding-box corners fit into the frustum (tight for flat / long parts)
+  const dir = new THREE.Vector3(1, -1.3, 0.9).normalize();
+  persp.position.copy(center).add(dir); persp.up.set(0, 0, 1); persp.lookAt(center); persp.updateMatrixWorld();
+  const ty = Math.tan(THREE.MathUtils.degToRad(persp.fov / 2)) * 0.92, tx = ty * aspect;
+  let dist = 1;
+  for (let i = 0; i < 8; i++) {
+    const c = new THREE.Vector3(i & 1 ? box.max.x : box.min.x, i & 2 ? box.max.y : box.min.y, i & 4 ? box.max.z : box.min.z);
+    const q = c.sub(center).applyQuaternion(persp.quaternion.clone().invert());   // camera space, camera at +dir
+    dist = Math.max(dist, Math.abs(q.x) / tx + q.z, Math.abs(q.y) / ty + q.z);
+  }
+  persp.position.copy(center).add(dir.multiplyScalar(dist));
+  persp.near = dist / 100; persp.far = dist * 10;
+  controls.target.copy(center);
+}
+
+function setView(v) {
+  mode = v;
+  document.querySelectorAll("[data-view]").forEach((b) => b.classList.toggle("on", b.dataset.view === v));
+  controls.enabled = v === "iso" || v === "grid";
+  if (v === "iso" || v === "grid") isoCamera(innerWidth / innerHeight / (v === "grid" ? 1 : 1));
+  controls.update();
+  draw();
+}
+
+function setClip(axis, t = clipT) {
+  clipAxis = axis; clipT = t;
+  document.getElementById("clipAxis").value = axis;
+  document.getElementById("clipPos").value = t;
+  if (!axis) { clipPlane.constant = 1e9; clipPlane.normal.set(-1, 0, 0); }
+  else {
+    const i = "xyz".indexOf(axis);
+    // keep the half facing away from the matching camera (front looks from -Y, right from +X, top from +Z),
+    // so that view and the iso view look straight at the cut
+    const sgn = axis === "y" ? 1 : -1;
+    const n = new THREE.Vector3(); n.setComponent(i, sgn);
+    clipPlane.normal.copy(n);
+    clipPlane.constant = -sgn * (box.min.getComponent(i) + t * (box.max.getComponent(i) - box.min.getComponent(i)));
+  }
+  draw();
+}
+
+const labels = [];
+function label(text, x, y) {
+  const el = document.createElement("div"); el.className = "vlabel"; el.textContent = text;
+  el.style.left = `${x + 8}px`; el.style.top = `${y + 6}px`; document.body.appendChild(el); labels.push(el);
+}
+
+function draw() {
+  const W = innerWidth, H = innerHeight, top = document.getElementById("bar").getBoundingClientRect().bottom + 4;
+  renderer.setSize(W, H);
+  labels.splice(0).forEach((l) => l.remove());
+  sun.position.copy(center).add(new THREE.Vector3(1, -1.5, 2).multiplyScalar(size.length() + 1));
+  sun.target.position.copy(center);
+  const views = mode === "grid"
+    ? [["iso", 0, top, W / 2, (H - top) / 2], ["front", W / 2, top, W / 2, (H - top) / 2],
+       ["top", 0, top + (H - top) / 2, W / 2, (H - top) / 2], ["right", W / 2, top + (H - top) / 2, W / 2, (H - top) / 2]]
+    : [[mode, 0, top, W, H - top]];
+  for (const [v, x, y, w, h] of views) {
+    const cam = v === "iso" ? persp : ortho[v];
+    if (v === "iso") { persp.aspect = w / h; persp.updateProjectionMatrix(); } else fitOrtho(cam, v, w / h);
+    renderer.setViewport(x, H - y - h, w, h);
+    renderer.setScissor(x, H - y - h, w, h);
+    renderer.render(scene, cam);
+    if (mode === "grid") label({ iso: "Iso", front: "Vorne (−Y)", top: "Oben (+Z)", right: "Rechts (+X)" }[v], x, y);
+  }
+}
+
+document.querySelectorAll("[data-view]").forEach((b) => b.onclick = () => setView(b.dataset.view));
+document.getElementById("edges").onclick = () => { edgesOn = !edgesOn; buildEdges(); draw(); };
+document.getElementById("clipAxis").onchange = (e) => setClip(e.target.value);
+document.getElementById("clipPos").oninput = (e) => setClip(clipAxis, +e.target.value);
+document.getElementById("partsBtn").onclick = () => document.getElementById("parts").classList.toggle("hidden");
+addEventListener("resize", () => setView(mode));
+addEventListener("dragover", (e) => e.preventDefault());
+addEventListener("drop", async (e) => {
+  e.preventDefault();
+  const file = e.dataTransfer.files[0];
+  if (file) new GLTFLoader().parse(await file.arrayBuffer(), "", (g) => setModel(g, file.name));
+});
+
+let resolveReady;
+const ready = new Promise((r) => resolveReady = r);
+window.viewer = {
+  ready, setView, setClip,
+  edges: (on) => { edgesOn = on; buildEdges(); draw(); },
+  show: (names) => { parts.forEach((p) => p.visible = !names || names.some((n) => p.name.includes(n))); draw(); },
+  // close-up for checking details: look at point p (mm) from direction dir at distance d, perspective view
+  focus: (p, d, dir = [0.4, -1, 1.2]) => {
+    setView("iso");
+    const c = new THREE.Vector3(...p);
+    persp.position.copy(c).add(new THREE.Vector3(...dir).normalize().multiplyScalar(d));
+    persp.near = d / 100; persp.far = d * 100;
+    controls.target.copy(c); controls.update(); draw();
+  },
+  info: () => ({ size: size.toArray(), min: box.min.toArray(), max: box.max.toArray(), parts: parts.map((p) => p.name) }),
+};
+
+// reload automatically when the GLB is rewritten (script re-run), keeping camera, section and view
+let stamp = null;
+async function lastModified() {
+  try { return (await fetch(f, { method: "HEAD", cache: "no-store" })).headers.get("last-modified"); } catch { return null; }
+}
+async function watch() {
+  const s = await lastModified();
+  if (s && stamp && s !== stamp) {
+    stamp = s;
+    new GLTFLoader().load(`${f}?t=${Date.now()}`, (g) => setModel(g, f.split("/").pop(), true));
+  }
+  setTimeout(watch, 1500);
+}
+
+const f = params.get("f");
+if (f) {
+  lastModified().then((s) => { stamp = s; setTimeout(watch, 1500); });
+  new GLTFLoader().load(f, (g) => { setModel(g, f.split("/").pop()); resolveReady(window.viewer.info()); },
+    (p) => { if (p.total) document.getElementById("msg").textContent = `Lade … ${Math.round(p.loaded / p.total * 100)} %`; },
+    (err) => { document.getElementById("msg").textContent = `Fehler: ${err.message || err}`; resolveReady({ error: String(err) }); });
+} else {
+  document.getElementById("msg").textContent = "GLB-Datei hierher ziehen oder ?f=pfad/datei.glb";
+}
+</script>
+</body>
+</html>

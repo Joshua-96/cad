@@ -1,11 +1,9 @@
 # Python 3.10 venv:  .venv\Scripts\python.exe -m pip install -r requirements.txt
-# Not from pip: bpy (Blender 5.2, for projects\world_map\blender_world_map.py) and Bambu Studio (bambu_slice.py)
+# Not from pip: Bambu Studio (bambu_slice.py). Previews: viewer.html loads three.js from the CDN.
 
-# CAD, viewer, previews
+# CAD, live viewer
 build123d==0.12.0
 ocp_viewer==1.1.3
-pyvista==0.49.0
-vtk==9.7.1
 
 # geometry, data, plots
 numpy==2.2.6
@@ -15,6 +13,7 @@ matplotlib==3.10.9
 pillow==12.2.0
 ezdxf==1.4.4
 Hershey-Fonts==2.1.0
+vtk==9.7.1            # world_map: terrain decimation (vtkDecimatePro)
 
 # lint
 flake8==7.4.1
