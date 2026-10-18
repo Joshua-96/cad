@@ -45,8 +45,9 @@ with settings already applied, or needs more than one colour.
   - `--load-settings` with the system machine/process presets crashed, even on a plain STL, because of the
     `inherits` chain. Don't use it. Put a complete config in the 3MF instead.
 - Template for `project_settings.config`: run the CLI on your 3MF *without* `--slice`. That gives a round trip,
-  and Bambu writes a complete native project. Extract `Metadata/project_settings.config` from it once and use
-  it as the template. Patch only the keys you need, such as `filament_colour`, `wipe_tower_x/y`,
+  and Bambu writes a complete native project. Extract `Metadata/project_settings.config` from it once into
+  `projects\<p>\templates\` (versioned) and use it as the template. A ready one for the P2S is in
+  `projects\world_map\templates\`. Patch only the keys you need, such as `filament_colour`, `wipe_tower_x/y`,
   `flush_volumes_matrix` and `wall_generator`.
 - Several filaments on one nozzle need `filament_map_mode` = Manual and `filament_maps` "1 1 1 1" (in the
   plate block). Without them the CLI fails when assigning filaments to nozzles.

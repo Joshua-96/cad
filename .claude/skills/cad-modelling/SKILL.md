@@ -18,11 +18,13 @@ The user describes parts; you write build123d scripts, show them in the user's l
     projects\
       <project>\                      e.g. world_map, aufsatzhalter, regal_fuss
         <part>.py, …                  the project's scripts (several parts / steps per project are fine)
-        data\                         input data (downloads, datasets), only if needed
-        exports\                      STEP / STL / 3MF / sliced files, intermediate results
-        renders\                      PNG previews
+        data\                         downloaded input data (not in git) + README.md with the download sources
+        templates\                    hand-made / non-reproducible inputs (e.g. Bambu project_settings.config)
+        exports\                      STEP / STL / 3MF / sliced files, intermediate results (not in git)
+        renders\                      PNG previews (not in git)
   ```
   New part → new project folder (or the existing project it belongs to). Never put scripts, exports or renders into the root. Helpers that are useful beyond one project go into the root as a module and get a line under "Helpers" below.
+- **Git repo** (branch `main`, no remote). `.gitignore` excludes `.venv`, `exports\`, `renders\` and `data\`. Only code and inputs that can't be rebuilt are versioned. So anything a script *reads* that isn't generated or downloaded belongs in `templates\` (or next to the script), never in `exports\`. For downloads, write the source URLs into `data\README.md`. Commit at the end of a finished piece of work. Don't push unless the user asks.
 - Python: `C:\Users\joshu\cad\.venv\Scripts\python.exe` (venv on Python 3.10 — `py -3.12` is broken on this machine, don't use it)
 - Packages: `build123d`, `ocp_viewer` (standalone viewer), `pyvista` (offscreen renders)
 - Shared modules are importable from any project because `.venv\Lib\site-packages\cad_shared.pth` contains `C:\Users\joshu\cad`.
