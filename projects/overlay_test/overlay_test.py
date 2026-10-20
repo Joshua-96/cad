@@ -45,8 +45,11 @@ TERRACE_H = 5.0
 SPLIT_Z = 6.0          # green below, brown above
 LAYER = 0.2
 PLACE = (98.0, 98.0)   # tile corner on the bed
-COLOURS = ["#5E8C4A", "#B08A5A", "#F4F4F2", "#161616"]
-BLACK = 4
+# The user's real AMS (filament number = AMS slot). Bambu Studio maps filaments to trays by colour (and
+# type); printing from the printer screen / SD card maps by order, so the numbers match the slots too.
+AMS = {1: ("black", "#000000"), 2: ("green", "#5E8C4A"), 3: ("brown", "#B08A5A"), 4: ("blue", "#1F4FA8")}
+OVERLAY, LOW, HIGH = 1, 2, 3                       # black lines, relief below / above SPLIT_Z
+COLOURS = [AMS[i][1] for i in sorted(AMS)]
 FILAMENT = os.path.join(bambu_slice.PROFILES, "Bambu PLA Matte @BBL P2S.json")
 FILAMENT_ID = "GFA01"
 CAP = 3.5              # lettering cap height
@@ -120,10 +123,10 @@ def write_project(path, v, f):
              f'  <item objectid="2" p:UUID="{uuid.uuid4()}" '
              f'transform="1 0 0 0 1 0 0 0 1 {PLACE[0]:.3f} {PLACE[1]:.3f} 0" printable="1"/>\n </build>\n</model>\n')
     settings = ('<?xml version="1.0" encoding="UTF-8"?>\n<config>\n  <object id="2">\n'
-                f'    <metadata key="name" value="{NAME}"/>\n    <metadata key="extruder" value="1"/>\n'
+                f'    <metadata key="name" value="{NAME}"/>\n    <metadata key="extruder" value="{LOW}"/>\n'
                 '    <part id="1" subtype="normal_part">\n      <metadata key="name" value="Relief"/>\n'
                 '      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>\n'
-                '      <metadata key="extruder" value="1"/>\n'
+                f'      <metadata key="extruder" value="{LOW}"/>\n'
                 f'      <mesh_stat face_count="{len(f)}" edges_fixed="0" degenerate_facets="0" facets_removed="0" '
                 'facets_reversed="0" backwards_edges="0"/>\n    </part>\n  </object>\n'
                 '  <plate>\n    <metadata key="plater_id" value="1"/>\n    <metadata key="plater_name" value=""/>\n'
@@ -134,13 +137,13 @@ def write_project(path, v, f):
     ranges = ('<?xml version="1.0" encoding="utf-8"?>\n<objects>\n <object id="1">\n'
               + "".join(f'  <range min_z="{lo:.3f}" max_z="{hi:.3f}">\n   <option opt_key="extruder">{ext}</option>\n'
                         f'   <option opt_key="layer_height">{LAYER}</option>\n  </range>\n'
-                        for lo, hi, ext in ((0.0, SPLIT_Z, 1), (SPLIT_Z, 60.0, 2)))
+                        for lo, hi, ext in ((0.0, SPLIT_Z, LOW), (SPLIT_Z, 60.0, HIGH)))
               + ' </object>\n</objects>\n')
     with open(TEMPLATE, encoding="utf-8") as fh:
         proj = json.load(fh)
     proj["filament_colour"] = COLOURS
     proj["layer_height"] = str(LAYER)
-    proj["flush_volumes_matrix"] = [str(0 if a == b else 120 if b == BLACK else 280)
+    proj["flush_volumes_matrix"] = [str(0 if a == b else 120 if b == OVERLAY else 280)
                                     for a in range(1, 5) for b in range(1, 5)]
     proj["wall_generator"] = "arachne"
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
@@ -216,8 +219,8 @@ def main():
     tool = Toolhead()
     for tag, batches in (("", "auto"), ("_end_only", None)):
         dst = os.path.join(OUT, f"{NAME}{tag}.gcode.3mf")
-        rep = add_overlay(sliced, dst, 1, polylines, slot=BLACK, width=0.45, height=0.25, tool=tool,
-                          colour=COLOURS[BLACK - 1], tray_id=FILAMENT_ID, batches=batches)
+        rep = add_overlay(sliced, dst, 1, polylines, slot=OVERLAY, width=0.45, height=0.25, tool=tool,
+                          colour=COLOURS[OVERLAY - 1], tray_id=FILAMENT_ID, batches=batches)
         print(f"{os.path.basename(dst)}: {rep.summary()}")
         for p in rep.passes:
             print(f"  pass after z={p['z']:.2f} (layer {p['layer']}{', final' if p['final'] else ''}): "
