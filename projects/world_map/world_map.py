@@ -70,7 +70,7 @@ PEAK_MIN = 100.0        # m: a cell maximum this far above the bilinear value co
 BORDER_W = 1.0          # black border line width
 BORDER_CELLS = max(1, round(BORDER_W / 2 / CELL))   # cells on each side of a border
 MICRO_STATE = 8.0       # mm^2: smaller countries (San Marino, Vatican, Luxembourg, Brunei...) get no border ring
-GRAT_ISLAND = 0.0       # mm^2: graticule lines may cross islands up to this size (0: never over land)
+GRAT_ISLAND = 4.0       # mm^2: graticule lines cross islets up to this size (no dashes); larger land stops them
 GAP_CELLS = max(1, round(0.5 / CELL))               # 0.5 mm: lake outline, river width, label clearance
 FLAT_ERR = 0.002        # mesh simplification: max deviation on flat faces (bottoms, ocean)
 TERRAIN_ERR = 0.02      # ... on the relief (well below one 0.08 mm layer)
@@ -1473,12 +1473,13 @@ def render_overview(plate, land, ocean, seams, tile, country, info, anchors, ids
     for sa, sb in ((np.s_[:, :-1], np.s_[:, 1:]), (np.s_[:-1, :], np.s_[1:, :])):
         pa, pb = plate[sa], plate[sb]
         mm = (pa != pb) & (pa > 0) & (pb > 0)
-        typ = np.where(land[sa] & land[sb] & (country[sa] != country[sb]), 1,
-                       np.where(land[sa] | land[sb], 3, np.where(tile[sa] != tile[sb], 2, 4)))
+        typ = np.where(land[sa] & land[sb], np.where(country[sa] != country[sb], 1, 3),
+                       np.where(land[sa] | land[sb], 5, np.where(tile[sa] != tile[sb], 2, 4)))
         st[sa][mm] = typ[mm]
         st[sb][mm] = typ[mm]
     st = ndimage.grey_dilation(st, size=5)
-    cols = {1: (0.85, 0.1, 0.1), 2: (0.0, 0.0, 0.0), 3: (0.95, 0.55, 0.0), 4: (0.5, 0.0, 0.7)}
+    cols = {1: (0.85, 0.1, 0.1), 2: (0.0, 0.0, 0.0), 3: (0.95, 0.55, 0.0), 4: (0.5, 0.0, 0.7),
+            5: (0.0, 0.65, 0.75)}
     for t, c in cols.items():
         rgb[(st == t) & (plate > 0)] = c
     rgb[plate == 0] = 1.0
@@ -1504,8 +1505,8 @@ def render_overview(plate, land, ocean, seams, tile, country, info, anchors, ids
     handles = [Line2D([], [], color=c, lw=4) for c in cols.values()] + \
         [Line2D([], [], ls="", marker="o", ms=10, mfc="#e8002d", mec="black")]
     ax.legend(handles, ["Naht: Landesgrenze (schwarze Grenzlinie)", "Naht: Gradnetz (Meer, schwarz)",
-                        "Naht: unsichtbar (Land / Küste, keine Linie)",
-                        "Naht: Ecke (gerade abgeschnitten) / Meer", "M5-Einschmelzmutter"],
+                        "Naht: unsichtbar (Land, keine Linie)",
+                        "Naht: Ecke (gerade abgeschnitten) / Meer", "Naht: Küste (unsichtbar)", "M5-Einschmelzmutter"],
               loc="upper left", fontsize=11)
     n_ins = sum(len(v) for v in anchors.values())
     ax.set_title(f"Weltkarte: {len(ids)} Platten (gelb beschriftet = weißer Satz grün/braun/weiß/schwarz, "

@@ -27,7 +27,8 @@ import shapely
 from scipy import ndimage
 
 DLON, DLAT = 5.0, 2.5       # graticule step for seams (deg)
-MAX_PIECE = 235.0           # plate bbox edge (or rotated rectangle edge) on the P2S bed (256)
+MAX_PIECE = 235.0           # plate bbox edge (or rotated rectangle edge) on the P2S bed (256) in the plan
+BED_MAX = 245.0             # hard limit for the final plates (re-routed seams may grow a plate up to this)
 MIN_WIDTH = 40.0            # no plate narrower than this (mm)
 PLATE_COST = 250.0          # mm of seam one extra plate is worth (big plates preferred)
 W_LAND, W_RELIEF = 0.5, 1.5  # seam cost factors: through land, through steep relief
@@ -42,11 +43,12 @@ LAND_ONLY = [(-85.0, -60.0, -35.0, -5.0)]   # Andes: land of this tile = white p
 COAST_OFFSET = 0.0          # mm: coast seam of a land-only plate runs this far inland (0: on the coastline)
 COAST_SMOOTH = 0.0          # land-only plates: smooth the coast seam over +-this (mm), always inland (0: off)
 ROUTE_MIN = 5.0             # mm of seam over land before a seam is re-routed (borders / invisible)
-ROUTE_CORRIDOR = (25.0, 15.0, 8.0)   # mm: the re-routed seam stays this close to the graticule seam (tries)
-ROUTE_COST = {"border": 0.35, "coast": 0.7, "land": 1.0, "brown": 1.5, "band": 2.0, "steep": 1.0,
+ROUTE_CORRIDOR = (70.0, 50.0, 35.0, 22.0, 12.0)   # mm: the re-routed seam stays this close to the graticule
+#                                                   seam (tries, widest first: detours of several cm to a border)
+ROUTE_COST = {"border": 0.08, "coast": 0.6, "land": 1.0, "brown": 1.5, "band": 2.0, "steep": 1.0,
               "water": 6.0, "ocean": 3.0, "seam_ocean": 0.3}    # per mm, see _route_cost
 ROUTE_LOW, ROUTE_STEEP = 300.0, 300.0   # m: lowland top (green band), elevation range in 3x3 cells = steep
-ROUTE_DEV = 0.01            # per mm of seam and mm away from the graticule seam
+ROUTE_DEV = 0.004           # per mm of seam and mm away from the graticule seam
 SPECK = 20.0               # mm^2: enclosed ocean specks (gaps between country polygons) become land
 CLAIM_MAX = 2500.0          # mm^2: a country piece up to this size may move to its country's main plate
 CLAIM_GAIN = 1.3            # ... if the border seam is at most this much longer than the graticule seam
@@ -91,17 +93,17 @@ def tile_outline(g, lo0, lo1, la0, la1, step=1.0):
     return np.column_stack([x, y])
 
 
-def fit_on_bed(pts):
+def fit_on_bed(pts, limit=MAX_PIECE):
     """(fits, rotation in deg that makes it fit, (w, h)) for a point set in mm: axis-aligned first."""
     w, h = np.ptp(pts[:, 0]), np.ptp(pts[:, 1])
-    if max(w, h) <= MAX_PIECE:
+    if max(w, h) <= limit:
         return True, 0.0, (w, h)
     hull = shapely.MultiPoint(pts).convex_hull
     rr = np.asarray(shapely.minimum_rotated_rectangle(hull).exterior.coords)
     e = rr[1] - rr[0]
     ang = np.degrees(np.arctan2(e[1], e[0]))
     s = sorted([np.hypot(*(rr[1] - rr[0])), np.hypot(*(rr[2] - rr[1]))])
-    return s[1] <= MAX_PIECE, -ang, (s[0], s[1])
+    return s[1] <= limit, -ang, (s[0], s[1])
 
 
 # --- optimisation ----------------------------------------------------------------------
@@ -336,7 +338,7 @@ def plate_raster(g, tiles, lon, lat, country, inside, elev=None, water=None, log
     n = _claims(g, plate, country, land, tiles, hulls)
     log(f"plates: {n} country pieces moved to their country's plate (seam on the border)")
     if elev is not None:
-        n, tried = reroute_seams(g, plate, country, inside, elev, water, no_ocean, hulls)
+        n, tried = reroute_seams(g, plate, country, inside, elev, water, no_ocean, hulls, log=log)
         log(f"plates: {n} of {tried} land seams re-routed (country borders, else invisible through lowland)")
     n, kept = _open_corners(g, plate, land, no_ocean, hulls)
     log(f"plates: {n} acute corners / necks opened (R {CORNER_R} mm), {kept} tips kept (no neighbour fits)")
@@ -466,7 +468,7 @@ def _split(ps, corr, path, a, b, country_s):
     return new
 
 
-def reroute_seams(g, plate, country, inside, elev, water, no_ocean, hulls, high_elev=4000.0):
+def reroute_seams(g, plate, country, inside, elev, water, no_ocean, hulls, high_elev=4000.0, log=None):
     """Land seams off the graticule: every stretch of seam between two plates that runs over land is
     re-routed (cheapest path inside a corridor around it, see _route_cost) between its two end points,
     so it follows country borders where they are near and otherwise runs invisibly through lowland.
@@ -500,36 +502,48 @@ def reroute_seams(g, plate, country, inside, elev, water, no_ocean, hulls, high_
             t = tuple(np.argwhere(el == 2)[0])
             dist = ndimage.distance_transform_edt(~comp) * g.CELL
             before = {k: neck_width(ps == k, g.CELL)[0] for k in (a, b)}
+            why = []
             for D in ROUTE_CORRIDOR:
                 corr = ab & (dist <= D)
                 path = _path(cost[sl] + ROUTE_DEV * dist, corr, s, t)
                 new = None if path is None else _split(ps, corr, path, a, b, cs)
-                if new is None or not _route_ok(g, new, ps, a, b, ls, elev[sl] > high_elev, no_ocean, before, sl):
+                bad = "no path / split" if new is None else \
+                    _route_ok(g, new, ps, a, b, ls, elev[sl] > high_elev, no_ocean, before, sl)
+                if bad:
+                    why.append(f"{D:.0f}: {bad}")
                     continue
                 ps = new
                 plate[sl] = ps
                 for k in (a, b):
                     hulls[k] = _hull(_corners(g, ps == k, sl[0].start, sl[1].start))
                 done += 1
+                on_b = cost[sl][path] <= ROUTE_COST["border"] + 1e-6
+                why.append(f"{D:.0f}: ok, {on_b.mean() * 100:.0f} % on borders")
                 break
+            if log is not None:
+                log(f"  seam P{a}/P{b} ({(comp & ls).sum() * g.CELL / 2:.0f} mm land): {'; '.join(why)}")
     return done, tried
 
 
 def _route_ok(g, new, old, a, b, land_s, high_s, no_ocean, before, sl):
+    """'' if the re-routed pair is fine, else the reason."""
     for k in (a, b):
         m = new == k
         if not m.any():
-            return False
+            return f"P{k} empty"
         lab, n = ndimage.label(m)
         if n > 1 and ndimage.sum(m, lab, np.arange(1, n + 1)).max() < 0.995 * m.sum():
-            return False
-        if not plate_fit(g, m, sl[0].start, sl[1].start)[0]:
-            return False
-        if k in no_ocean and ((m & ~land_s).any() or ((old == k) & ~m & high_s).sum() * g.CELL ** 2 > 2.0):
-            return False
+            return f"P{k} in pieces"
+        fits, _, wh, _ = plate_fit(g, m, sl[0].start, sl[1].start)
+        if not fits:
+            return f"P{k} {wh[0]:.0f}x{wh[1]:.0f} too big"
+        if k in no_ocean and (m & ~land_s).any():
+            return f"white P{k} takes ocean"
+        if k in no_ocean and ((old == k) & ~m & high_s).sum() * g.CELL ** 2 > 2.0:
+            return f"white P{k} loses high mountains"
         if neck_width(m, g.CELL)[0] < min(MIN_WIDTH, before[k]) - 1.0:
-            return False
-    return True
+            return f"P{k} neck {neck_width(m, g.CELL)[0]:.0f} mm"
+    return ""
 
 
 def _receiver(g, ps, part, k, land_s, no_ocean, hulls, r0, c0):
@@ -662,10 +676,10 @@ def _one_piece(g, plate, inside, land, no_ocean):
             return
 
 
-def plate_fit(g, mask, r0=0, c0=0):
+def plate_fit(g, mask, r0=0, c0=0, limit=BED_MAX):
     """fit_on_bed for a plate mask: (fits, rotation deg, (w, h)) and the rotation centre (mm)."""
     pts = _corners(g, mask, r0, c0)
-    fits, rot, wh = fit_on_bed(pts)
+    fits, rot, wh = fit_on_bed(pts, limit)
     t = np.radians(rot)
     rp = pts @ np.array([[np.cos(t), np.sin(t)], [-np.sin(t), np.cos(t)]])
     cen = (rp.min(0) + rp.max(0)) / 2
@@ -693,18 +707,19 @@ def neck_width(mask, cell):
 
 def seam_edges(plate, tile, country, land):
     """{(a, b): {type: edges}} for every plate pair: 'border' (both land, different country: drawn as the
-    border line), 'invisible' (land on a side otherwise: no black line, welded from the back), 'graticule'
-    (ocean, between plan tiles), 'corner' (ocean, rest)."""
+    border line), 'invisible' (land, same country: no black line, welded from the back), 'coast' (land /
+    ocean: invisible too), 'graticule' (ocean, between plan tiles), 'corner' (ocean, rest)."""
     out = {}
     for sa, sb in ((np.s_[:, :-1], np.s_[:, 1:]), (np.s_[:-1, :], np.s_[1:, :])):
         pa, pb = plate[sa], plate[sb]
         m = (pa != pb) & (pa > 0) & (pb > 0)
         ca, cb, la, lb = country[sa][m], country[sb][m], land[sa][m], land[sb][m]
-        typ = np.where(la & lb & (ca != cb), 0, np.where(la | lb, 2, np.where(tile[sa][m] != tile[sb][m], 1, 3)))
+        typ = np.where(la & lb, np.where(ca != cb, 0, 2), np.where(la | lb, 4,
+                       np.where(tile[sa][m] != tile[sb][m], 1, 3)))
         key = np.minimum(pa[m], pb[m]).astype(np.int64) * 100000 + np.maximum(pa[m], pb[m]) * 10 + typ
         for kk, n in zip(*np.unique(key, return_counts=True)):
             pair = (int(kk // 100000), int(kk // 10 % 10000))
-            out.setdefault(pair, {})[("border", "graticule", "invisible", "corner")[kk % 10]] = int(n)
+            out.setdefault(pair, {})[("border", "graticule", "invisible", "corner", "coast")[kk % 10]] = int(n)
     return out
 
 
