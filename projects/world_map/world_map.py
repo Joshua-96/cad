@@ -1080,12 +1080,17 @@ def black_split(mode, items, zcell, zmax):
     return [], []
 
 
+AMS_SLOTS = ("black", "brown", "green", "blue")   # A1..A4; white plates: A4 = white
+
+
 def colour_set(white, band_z):
-    """AMS slots and colour layer ranges (z from, z to, colour) of a plate; black is the modifier."""
+    """AMS slots 1-4 (filament / extruder order) and colour layer ranges (z from, z to, colour) of a plate;
+    black is the modifier. The user's AMS: A1 black, A2 brown, A3 green, A4 dark blue (white spool in A4 for
+    the white-set plates)."""
     if white:
-        return (["green", "brown", "white", "black"],
+        return (list(AMS_SLOTS[:3]) + ["white"],
                 [(0.0, band_z[0], "green"), (band_z[0], band_z[1], "brown"), (band_z[1], 99.0, "white")])
-    return (["green", "brown", "blue", "black"],
+    return (list(AMS_SLOTS),
             [(0.0, OCEAN_T, "blue"), (OCEAN_T, band_z[0], "green"), (band_z[0], 99.0, "brown")])
 
 
