@@ -40,6 +40,7 @@ WHITE_COST = 1.0            # per mm^2 of high mountain printed brown
 WHITE_MIN = 20.0            # mm^2: a tile without ocean but with less white is just a blue-less plate
 LAND_ONLY = [(-85.0, -60.0, -35.0, -5.0)]   # Andes: land of this tile = white plate, ocean to the neighbours
 COAST_OFFSET = 1.0          # mm: coast seam of a land-only plate runs this far inland
+COAST_SMOOTH = 3.0          # land-only plates: the coast seam is smoothed over +-this (mm), always inland
 SPECK = 20.0                # mm^2: enclosed ocean specks (gaps between country polygons) become land
 CLAIM_MAX = 2500.0          # mm^2: a country piece up to this size may move to its country's main plate
 CLAIM_GAIN = 1.3            # ... if the border seam is at most this much longer than the graticule seam
@@ -313,7 +314,8 @@ def plate_raster(g, tiles, lon, lat, country, inside, log=print):
             # ocean (and a COAST_OFFSET strip, islands) goes to the tile beyond the nearer meridian
             lo0, lo1 = t["ll"][:2]
             m = plate == k
-            rest = m & ~_largest(m & (ndimage.distance_transform_edt(land) * g.CELL > COAST_OFFSET))
+            keep = _smooth_west(g, _largest(m & (ndimage.distance_transform_edt(land) * g.CELL > COAST_OFFSET)))
+            rest = m & ~keep
             lo2 = np.where(lon[rest] < (lo0 + lo1) / 2, lo0 - 1e-3, lo1 + 1e-3)
             la2 = lat[rest]
             new = np.zeros(len(lo2), np.int32)
@@ -330,6 +332,26 @@ def plate_raster(g, tiles, lon, lat, country, inside, log=print):
     log(f"plates: {n} acute corners / necks opened (R {CORNER_R} mm), {kept} tips kept (no neighbour fits)")
     _one_piece(g, plate, inside, land, no_ocean)
     return tile, plate
+
+
+def _smooth_west(g, keep):
+    """Land-only plate: its west edge (the coast + COAST_OFFSET) as a smooth line that never leaves the land:
+    per row the west edge column, running max over +-COAST_SMOOTH, then two box means of half that width
+    (every averaged value still covers the row itself, so the line stays inland of the coast)."""
+    sl = ndimage.find_objects(keep.astype(np.int8))[0]
+    ks = keep[sl]
+    rows = np.flatnonzero(ks.any(1))
+    west = np.argmax(ks[rows], axis=1).astype(float)
+    w = max(1, int(round(COAST_SMOOTH / g.CELL)))
+    s = ndimage.maximum_filter1d(west, 2 * w + 1, mode="nearest")
+    for _ in range(2):
+        s = ndimage.uniform_filter1d(s, w + 1, mode="nearest")
+    out = np.zeros_like(keep)
+    cols = np.arange(ks.shape[1])
+    sub = np.zeros_like(ks)
+    sub[rows] = ks[rows] & (cols[None, :] >= np.ceil(s - 1e-6)[:, None])
+    out[sl] = sub
+    return _largest(out)
 
 
 def _receiver(g, ps, part, k, land_s, no_ocean, hulls, r0, c0):
@@ -405,6 +427,7 @@ def _open_corners(g, plate, land, no_ocean, hulls):
             area = tip.sum() * g.CELL ** 2
             if not lo <= area <= hi:
                 continue
+            tip = _chord(m, tip)
             j = _receiver(g, ps, tip, k, land[sl], no_ocean, hulls, sl[0].start, sl[1].start)
             if j is None:
                 kept += 1 if (ndimage.binary_dilation(tip) & (ps > 0) & (ps != k)).any() else 0
@@ -412,6 +435,28 @@ def _open_corners(g, plate, land, no_ocean, hulls):
             ps[tip] = j
             moved += 1
     return moved, kept
+
+
+def _chord(m, tip):
+    """A corner tip (the part of mask m outside its R-opening, touching the rest on one side) as a straight
+    cut instead of the arc: everything nearer the apex than the arc's middle, measured along the bisector.
+    Necks (rest on two sides) stay as they are."""
+    rest = m & ~tip
+    contact = ndimage.binary_dilation(tip) & rest
+    if ndimage.label(contact, np.ones((3, 3)))[1] != 1:
+        return tip
+    d, (ir, ic) = ndimage.distance_transform_edt(~contact, return_indices=True)
+    d = np.where(tip, d, -1)
+    ar, ac = np.unravel_index(np.argmax(d), d.shape)
+    u = np.array([ir[ar, ac] - ar, ic[ar, ac] - ac], float)
+    depth = np.hypot(*u)
+    if depth < 1:
+        return tip
+    u /= depth
+    gr, gc = np.indices(m.shape)
+    cut = m & ((gr - ar) * u[0] + (gc - ac) * u[1] < depth - 0.5)
+    lab = ndimage.label(cut)[0]
+    return lab == lab[ar, ac]
 
 
 def _one_piece(g, plate, inside, land, no_ocean):
