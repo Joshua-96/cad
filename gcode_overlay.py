@@ -93,6 +93,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 from scipy import ndimage
+from scipy.spatial import cKDTree
 
 FIL_DIAMETER = 1.75
 FIL_AREA = math.pi * FIL_DIAMETER ** 2 / 4
@@ -224,7 +225,7 @@ def _words(line):
     w = {}
     for tok in line.split(";", 1)[0].split()[1:]:
         c = tok[0]
-        if c in "XYZEIJ":
+        if c in "XYZEIJF":
             try:
                 w[c] = float(tok[1:])
             except ValueError:
@@ -685,61 +686,140 @@ class _Checker:
         return float(self.hf.at(pts, self.travel_z).max())
 
 
-def plan_paths(polylines, hf, tool, width, height, ds=0.25, z_offset=0.0, min_piece=1.0, material_min=0.05,
-               max_air=0.6):
-    """Resample, lift onto the surface, check collisions. Returns OverlayReport with kept paths.
+def auto_batches(tips, layer_tops, window, margin):
+    """Greedy batch heights (from layer_tops) so that every bead top t in `tips` lies in some window
+    [Z - window, Z - margin]. The topmost layer top means "after the whole print" and is returned as None."""
+    tops = np.unique(np.asarray(layer_tops, float))
+    t = np.sort(np.asarray(tips, float))
+    out, i = [], 0
+    while i < len(t):
+        lo = t[i]
+        cand = tops[(tops >= lo + margin - 1e-9) & (tops <= lo + window + 1e-9)]
+        if len(cand):
+            z = cand[-1]
+        else:
+            above = tops[tops >= lo + margin - 1e-9]
+            if not len(above):
+                out.append(None)
+                break
+            z = above[0]
+        if z >= tops[-1] - 1e-9:
+            out.append(None)
+            break
+        out.append(float(z))
+        i = int(np.searchsorted(t, z - margin + 1e-9, side="right"))
+    return out
+
+
+def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_offset=0.0, min_piece=1.0,
+               material_min=0.05, max_air=0.6, batch_margin=0.1, cell=0.1, bed=(256.0, 256.0), surface_z=None,
+               final_min=0.0, layer_tops=None):
+    """Resample, lift onto the surface, check collisions, assign every piece to a pass. Returns an
+    OverlayReport; ``rep.paths`` = (xyz [x, y, tip z, bead h], width, closed, batch index).
+
+    ``seg``: extrusion segments of the print (``extrusion_segments``). ``batches``: ascending layer tops
+    Z_k; pass k runs when everything up to Z_k is printed, so the toolhead can only meet material <= Z_k
+    (and the beads of earlier passes). ``None`` = after the whole print. A point joins the first pass
+    where its bead top (from the *finished* surface) is <= Z_k - ``batch_margin`` (nothing is printed
+    above it later) and the toolhead model clears the material printed so far. Pieces of the last
+    pass (None) shorter than ``final_min`` mm in total are dropped again (not worth a tool change).
+    ``batches="auto"`` picks the heights from ``layer_tops`` (``auto_batches``).
     Points with more than ``max_air`` mm between the bead bottom and the surface under the nozzle centre
-    (i.e. hanging over a terrace edge or cliff) count as off the part."""
-    chk = _Checker(hf, tool, ds)
+    (hanging over an edge) count as off the part."""
+    def field(zk, beads):
+        s = seg if zk is None else seg[seg[:, 4] <= zk + 1e-6]
+        h = rasterize_segments(s, cell, bed)
+        for w, arr in beads:
+            h.z = np.maximum(h.z, rasterize_segments(arr, cell, bed, bead_width=w).z)
+        if zk is None and surface_z is not None:
+            h = h.combine(surface_z)
+        return h
+
     rep = OverlayReport(height=height)
+    hf_final = field(None, [])
+    chk_final = _Checker(hf_final, tool, ds)
+    polys = []
     for xy, w in polylines:
         xy = np.asarray(xy, float)
-        w = width if w is None else float(w)
         if len(xy) < 2:
             continue
-        closed = bool(np.allclose(xy[0], xy[-1]))
-        pts = np.round(_resample(xy, ds), 3)            # G-code precision: check what is written
-        seg = _seg_len(pts)
-        rep.length_in += seg.sum()
-        tip = chk.contact(pts) + height + z_offset
-        under = hf.at(pts)
+        p = {"w": width if w is None else float(w), "closed": bool(np.allclose(xy[0], xy[-1]))}
+        pts = p["pts"] = np.round(_resample(xy, ds), 3)       # G-code precision: check what is written
+        p["seg"] = _seg_len(pts)
+        rep.length_in += p["seg"].sum()
+        p["tip"] = chk_final.contact(pts) + height + z_offset
+        p["under"] = under = hf_final.at(pts)
         # bead height actually filled under the nozzle centre: on slopes / layer steps the tip rides on the
         # high side, so extrude more (up to 2x) to fill the wedge below instead of printing into air
-        h_eff = np.clip(tip - under, height, 2.0 * height)
+        p["h_eff"] = np.clip(p["tip"] - under, height, 2.0 * height)
         # on the part, and not hanging over an edge (contact is the max over the tip disk, so on slopes
         # the bead bottom is a little above the surface under the centre; over a cliff it is far above)
-        on = (under > material_min) & (tip - z_offset - height - under <= max_air)
-        cone, body = chk.clearance(pts, tip)
-        ok = on & (cone >= tool.margin_cone) & (body >= tool.margin_body)
-        # also check the segment midpoints (the tip moves linearly between samples)
-        cone_m, body_m = chk.clearance(0.5 * (pts[:-1] + pts[1:]), 0.5 * (tip[:-1] + tip[1:]))
-        seg_ok = ok[:-1] & ok[1:] & (cone_m >= tool.margin_cone) & (body_m >= tool.margin_body)
-        # runs of good segments -> pieces; shorter than min_piece -> dropped
-        edges = np.flatnonzero(np.diff(np.r_[0, seg_ok.astype(np.int8), 0]))
-        keep = np.zeros_like(seg_ok)
-        for a, b in zip(edges[::2], edges[1::2]):            # segments a..b-1, points a..b
-            if seg[a:b].sum() >= min_piece:
-                keep[a:b] = True
-                xyz = np.column_stack([pts[a:b + 1], tip[a:b + 1], h_eff[a:b + 1]])
-                rep.paths.append((xyz, w, closed and a == 0 and b == len(seg)))
-                rep.min_clear_cone = min(rep.min_clear_cone, float(cone[a:b + 1].min()), float(cone_m[a:b].min()))
-                rep.min_clear_body = min(rep.min_clear_body, float(body[a:b + 1].min()), float(body_m[a:b].min()))
-        rep.length_kept += seg[keep].sum()
+        p["on"] = (under > material_min) & (p["tip"] - z_offset - height - under <= max_air)
+        p["batch"] = np.full(len(p["seg"]), -1)
+        p["hit"] = np.zeros(len(p["seg"]), bool)
+        polys.append(p)
+    if isinstance(batches, str) and batches == "auto":
+        tips = np.concatenate([p["tip"][p["on"]] for p in polys] or [np.zeros(0)])
+        window = min(b[4] for b in tool.boxes()) - tool.margin_body
+        batches = auto_batches(tips, layer_tops, window, batch_margin) or [None]
+    rep.checkers, rep.batch_z, beads = [], [], []
+    for k, zk in enumerate(batches):
+        hf = field(zk, beads)
+        chk = _Checker(hf, tool, ds)
+        pieces = []
+        for pi, p in enumerate(polys):
+            free = p["batch"] < 0
+            if not free.any():
+                continue
+            pts = p["pts"]
+            tip = np.maximum(p["tip"], chk.contact(pts) + height + z_offset)     # earlier beads raise it
+            elig = np.ones(len(pts), bool) if zk is None else tip <= zk - batch_margin
+            cone, body = chk.clearance(pts, tip)
+            mid, tip_m = 0.5 * (pts[:-1] + pts[1:]), 0.5 * (tip[:-1] + tip[1:])
+            cone_m, body_m = chk.clearance(mid, tip_m)
+            clear = (cone >= tool.margin_cone) & (body >= tool.margin_body)
+            clear_m = (cone_m >= tool.margin_cone) & (body_m >= tool.margin_body)
+            cand = free & elig[:-1] & elig[1:] & p["on"][:-1] & p["on"][1:]
+            p["hit"] |= cand & ~(clear[:-1] & clear[1:] & clear_m)
+            seg_ok = cand & clear[:-1] & clear[1:] & clear_m
+            edges = np.flatnonzero(np.diff(np.r_[0, seg_ok.astype(np.int8), 0]))
+            for a, b in zip(edges[::2], edges[1::2]):            # segments a..b-1, points a..b
+                if p["seg"][a:b].sum() >= min_piece:
+                    pieces.append((pi, a, b, tip[a:b + 1], min(cone[a:b + 1].min(), cone_m[a:b].min()),
+                                   min(body[a:b + 1].min(), body_m[a:b].min())))
+        mm = sum(polys[pi]["seg"][a:b].sum() for pi, a, b, *_ in pieces)
+        if zk is None and k > 0 and mm < final_min:
+            pieces = []
+        new = {}
+        for pi, a, b, tip, cmin, bmin in pieces:
+            p = polys[pi]
+            p["batch"][a:b] = k
+            xyz = np.column_stack([p["pts"][a:b + 1], tip, p["h_eff"][a:b + 1]])
+            rep.paths.append((xyz, p["w"], p["closed"] and a == 0 and b == len(p["seg"]), k))
+            rep.min_clear_cone = min(rep.min_clear_cone, float(cmin))
+            rep.min_clear_body = min(rep.min_clear_body, float(bmin))
+            new.setdefault(p["w"], []).append(np.column_stack([xyz[:-1, :2], xyz[1:, :2],
+                                                               np.maximum(xyz[:-1, 2], xyz[1:, 2])]))
+        beads += [(w, np.vstack(v)) for w, v in new.items()]
+        rep.checkers.append(chk)
+        rep.batch_z.append(zk)
+    for p in polys:
+        keep = p["batch"] >= 0
+        rep.length_kept += p["seg"][keep].sum()
         edges = np.flatnonzero(np.diff(np.r_[0, (~keep).astype(np.int8), 0]))
-        hit = (cone < tool.margin_cone) | (body < tool.margin_body)
-        hit_m = (cone_m < tool.margin_cone) | (body_m < tool.margin_body)
+        under, on = p["under"], p["on"]
         for a, b in zip(edges[::2], edges[1::2]):
             if (under[a:b + 1] <= material_min).mean() > 0.5:
                 why = "off_part"                     # mostly beside the part
-            elif hit[a:b + 1].any() or hit_m[a:b].any():
+            elif p["hit"][a:b].any():
                 why = "collision"
             elif not on[a:b + 1].all():
                 why = "off_part"                     # hanging over an edge
             else:
                 why = "short"
-            rep.dropped.append((pts[a:b + 1], why))
-            setattr(rep, f"dropped_{why}", getattr(rep, f"dropped_{why}") + seg[a:b].sum())
-    rep._checker = chk
+            rep.dropped.append((p["pts"][a:b + 1], why))
+            setattr(rep, f"dropped_{why}", getattr(rep, f"dropped_{why}") + p["seg"][a:b].sum())
+    rep.hf_final = hf_final
     return rep
 
 
@@ -781,7 +861,7 @@ def order_paths(paths, start=(0.0, 0.0)):
                 k = int(np.argmin(d))
                 if d[k] < best:
                     best, bi, mode = d[k], int(i), k + 2
-        xyz, w, _ = paths[bi]
+        xyz, w = paths[bi][0], paths[bi][1]
         if mode == 1:
             xyz = xyz[::-1]
         elif mode >= 2:
@@ -808,119 +888,171 @@ def _last(pattern, lines, end, group=1, cast=float):
     return None
 
 
-def build_overlay_gcode(lines, end_idx, cfg, rep, slot, speed, travel_speed, fan, nozzle_temp, accel):
-    """G-code text of the overlay block; fills rep timings/E. lines[:end_idx] is the original print."""
-    cur = _last(r"^T(\d+)\s*$", lines, end_idx, cast=int)
-    cur = 0 if cur is None or cur >= 255 else cur
-    nxt = slot - 1
-    z_now = _last(r"^G[0-3] .*Z([-\d.]+)", lines, end_idx) or 0.0
-    max_layer_z = _last(r"^; Z_HEIGHT: ([\d.]+)", lines, end_idx) or z_now
-    n_layers = sum(1 for ln in lines[:end_idx] if ln.startswith("; CHANGE_LAYER"))
-    tc_before = sum(1 for ln in lines[:end_idx] if re.match(r"^M620 S(\d+)A\s*$", ln))
-    rep.toolchanges_before = tc_before
-    fz = 1200.0                                                         # Z feed mm/min
-    ret = float(cfg.get("retraction_length", "0.8").split(",")[0])
-    ret_tc = float(cfg.get("retract_length_toolchange", "2").split(",")[0])
+_TC = re.compile(r"^M620 S(\d+)A\s*$")         # a real filament change (the start G-code's load is indented)
+
+
+def layer_insertions(lines, end_idx):
+    """Where an overlay pass can run: [(z of the finished layer, line index, 0-based layer index of the
+    block it lands in)]. One after every finished layer - after the wipe / retraction that ends it,
+    before the next layer's change G-code - and the end of the print (a new layer after the last)."""
+    out, z_prev, n, i = [], None, 0, 0
+    while i < end_idx:
+        if not lines[i].startswith("; CHANGE_LAYER"):
+            i += 1
+            continue
+        z_new, j = None, i + 1
+        while j < end_idx and lines[j].startswith(("; Z_HEIGHT", "; LAYER_HEIGHT")):
+            if lines[j].startswith("; Z_HEIGHT"):
+                z_new = float(lines[j].split(":")[1])
+            j += 1
+        if j < end_idx and lines[j].startswith("; WIPE_START"):
+            while j < end_idx and not lines[j].startswith("; WIPE_END"):
+                j += 1
+            j += 1
+        while j < end_idx and re.match(r"^G1 E-[\d.]+ F\d+\s*$", lines[j]):
+            j += 1
+        if z_prev is not None:
+            out.append((z_prev, j, n))
+        z_prev, n, i = z_new, n + 1, j
+    out.append((z_prev, end_idx, n))
+    return out
+
+
+def _states(lines, idxs):
+    """Printer state just before each line index: x, y, z, f (mm/min), tool (0-based), r (retracted mm),
+    fan (M106 S), acc (M204 S). Assumes relative extrusion (M83), as Bambu writes."""
+    want = sorted(set(idxs))
+    res, wi = {}, 0
+    st = {"x": 0.0, "y": 0.0, "z": 0.0, "f": 3000.0, "tool": 0, "r": 0.0, "fan": 0, "acc": 10000}
+    rel_xyz = False
+    for i, ln in enumerate(lines):
+        while wi < len(want) and want[wi] == i:
+            res[i] = dict(st)
+            wi += 1
+        if wi >= len(want):
+            break
+        s = ln.lstrip()
+        if not s or s[0] == ";":
+            continue
+        if s.startswith(_MOVE):
+            w = _words(s)
+            for a, k in (("X", "x"), ("Y", "y"), ("Z", "z")):
+                if a in w:
+                    st[k] = st[k] + w[a] if rel_xyz else w[a]
+            if "F" in w:
+                st["f"] = w["F"]
+            if "E" in w:
+                if w["E"] > 0 and ("X" in w or "Y" in w):
+                    st["r"] = 0.0
+                else:
+                    st["r"] = max(0.0, st["r"] - w["E"])
+        elif s.startswith("G91"):
+            rel_xyz = True
+        elif s.startswith("G90"):
+            rel_xyz = False
+        elif (m := re.match(r"^T(\d+)\s*$", s)) and int(m.group(1)) < 255:
+            st["tool"] = int(m.group(1))
+        elif m := re.match(r"^M106 S(\d+)", s):
+            st["fan"] = int(m.group(1))
+        elif m := re.match(r"^M204 S(\d+)", s):
+            st["acc"] = int(m.group(1))
+    while wi < len(want):
+        res[want[wi]] = dict(st)
+        wi += 1
+    return res
+
+
+def _retract_len(cfg, i):
+    try:
+        return float(cfg_value(cfg, "filament_retraction_length")[i])
+    except (KeyError, ValueError, TypeError):
+        return float(cfg.get("retraction_length", "0.8").split(",")[0])
+
+
+def _pass_gcode(cfg, st, k, zk, final, paths, chk, slot, tc_count, layer_num, height, speed, travel_speed, fan,
+                nozzle_temp, accel):
+    """G-code lines of one overlay pass at the insertion point with printer state `st` (``_states``),
+    after the layer at ``zk``. A mid-print pass changes to `slot`, draws, changes back to the tool in use
+    and restores position, retraction, fan, acceleration and feed rate; the final pass is a new layer
+    after the last one. Returns (lines, info): e (overlay mm), flush {slot: mm}, t (s), changes, travel."""
+    cur, nxt = st["tool"], slot - 1
+    ret, ret_tc = _retract_len(cfg, nxt), float(cfg.get("retract_length_toolchange", "2").split(",")[0])
     flow = float(cfg_value(cfg, "filament_flow_ratio")[nxt]) if "filament_flow_ratio" in cfg else 1.0
-    chk = rep._checker
-    out = [f"{OV_START} gcode_overlay.py: slot {slot}, {len(rep.paths)} paths, {rep.length_kept:.1f} mm",
-           "; CHANGE_LAYER", f"; Z_HEIGHT: {_f(max(p[0][:, 2].max() for p in rep.paths))}",
-           f"; LAYER_HEIGHT: {_f(rep.height)}", f"M73 L{n_layers + 1}",
-           f"M991 S0 P{n_layers} ;notify layer change"]
-    t = 0.0
-    if cur != nxt:
-        tc, flush = toolchange_gcode(cfg, cur, nxt, max_layer_z, z_now, tc_before + 1, n_layers)
-        tc = re.sub(rf"^(T{nxt})\s*$", r"\1\nM73 E0", tc, count=1, flags=re.M)
-        out += [f"G1 E-{_f(max(ret_tc - ret, 0))} F1800", "; filament end gcode ", tc]
-        rep.flush_mm = flush
-        rep.toolchanges_after = tc_before + 1
-        t += 60.0 + flush / (float(cfg_value(cfg, "filament_max_volumetric_speed")[nxt]) / BAMBU_AREA)
-        z_cur = max_layer_z + 3.0
-        unret = ret_tc
+    maxvol = cfg_value(cfg, "filament_max_volumetric_speed")
+    temps = cfg_value(cfg, "nozzle_temperature")
+    fz = 1200
+    info = {"e": 0.0, "flush": {}, "t": 0.0, "changes": 0, "travel": 0.0}
+    top = max(p[0][:, 2].max() for p in paths)
+    mm = sum(_seg_len(p[0]).sum() for p in paths)
+    out = [f"{OV_START} gcode_overlay.py pass {k + 1} after z={_f(zk)}: slot {slot}, {len(paths)} paths, "
+           f"{mm:.1f} mm"]
+    if final:
+        out += ["; CHANGE_LAYER", f"; Z_HEIGHT: {_f(top)}", f"; LAYER_HEIGHT: {_f(height)}",
+                f"M73 L{layer_num + 1}", f"M991 S0 P{layer_num} ;notify layer change"]
+
+    def change(a, b, z_now, count):
+        tc, flush = toolchange_gcode(cfg, a, b, zk, z_now, count, layer_num)
+        tc = re.sub(rf"^(T{b})\s*$", r"\1\nM73 E0", tc, count=1, flags=re.M)
+        info["flush"][b + 1] = info["flush"].get(b + 1, 0.0) + flush
+        info["changes"] += 1
+        info["t"] += 60.0 + flush / (float(maxvol[b]) / BAMBU_AREA)
+        return ["; filament end gcode ", *tc.split("\n"), f"M104 S{int(float(temps[b]))} ; set nozzle temperature"]
+
+    z_cur, r_state = st["z"], st["r"]
+    swap = cur != nxt
+    if swap:
+        if ret_tc - r_state > 1e-6:
+            out.append(f"G1 E-{_f(ret_tc - r_state)} F1800")
+        out += change(cur, nxt, z_cur, tc_count + 1)
+        z_cur, r_state, pos = zk + 3.0, ret_tc, None
     else:
-        rep.toolchanges_after = tc_before
-        z_cur = z_now
-        unret = ret
+        pos = np.array([st["x"], st["y"]])
     if nozzle_temp:
         out.append(f"M109 S{int(nozzle_temp)} ; overlay nozzle temperature")
     out += [f"M106 S{int(round(fan * 255))} ; part fan for the overlay", "; filament start gcode",
             f"M204 S{int(accel)}", "; FEATURE: Top surface"]
-    ordered = order_paths(rep.paths, start=(0.0, 0.0))
-    pos = None
-    for xyz, w in ordered:
+    t = 0.0
+    for xyz, w in order_paths(paths, start=(st["x"], st["y"])):
         xyz = _simplify(xyz)
         a = xyz[0]
         if pos is None:                                   # coming from the AMS cutter: clear everything
-            zt = float(chk.travel_z.max())
-            dist = 0.0
+            zt, dist = float(chk.travel_z.max()), 0.0
         else:
-            zt = chk.travel_height(pos, a[:2])
-            dist = float(np.hypot(*(a[:2] - pos)))
+            zt, dist = chk.travel_height(pos, a[:2]), float(np.hypot(*(a[:2] - pos)))
         zt = max(zt, z_cur + 0.4, a[2] + 0.4)
-        out.append(f"; LINE_WIDTH: {_f(w)}")
-        out.append(f"G1 Z{_f(zt)} F{int(fz)}")
-        out.append(f"G1 X{_f(a[0])} Y{_f(a[1])} F{int(travel_speed * 60)}")
-        out.append(f"G1 Z{_f(a[2])} F{int(fz)}")
-        out.append(f"G1 E{_f(unret)} F1800")
-        unret = ret
+        out += [f"; LINE_WIDTH: {_f(w)}", f"G1 Z{_f(zt)} F{fz}",
+                f"G1 X{_f(a[0])} Y{_f(a[1])} F{int(travel_speed * 60)}", f"G1 Z{_f(a[2])} F{fz}"]
+        if r_state > 0:
+            out.append(f"G1 E{_f(r_state)} F1800")
         t += (zt - z_cur + zt - a[2]) / (fz / 60) + dist / travel_speed + 1.0
-        rep.travel_mm += dist
+        info["travel"] += dist
         seg3 = np.linalg.norm(np.diff(xyz[:, :3], axis=0), axis=1)
-        h = 0.5 * (xyz[1:, 3] + xyz[:-1, 3]) if xyz.shape[1] > 3 else np.full(len(seg3), rep.height)
+        h = 0.5 * (xyz[1:, 3] + xyz[:-1, 3]) if xyz.shape[1] > 3 else np.full(len(seg3), height)
         e = w * h * seg3 / FIL_AREA * flow
         out.append(f"G1 F{int(speed * 60)}")
-        for (x, y, z), de in zip(xyz[1:, :3], e):
-            out.append(f"G1 X{_f(x)} Y{_f(y)} Z{_f(z)} E{de:.5f}")
-        rep.e_mm += float(e.sum())
+        out += [f"G1 X{_f(x)} Y{_f(y)} Z{_f(z)} E{de:.5f}" for (x, y, z), de in zip(xyz[1:, :3], e)]
+        info["e"] += float(e.sum())
         t += seg3.sum() / speed
         out.append(f"G1 E-{_f(ret)} F1800")
-        z_cur = float(xyz[-1, 2])
-        pos = xyz[-1, :2]
-    out.append(f"G1 Z{_f(max(z_cur + 1.0, max_layer_z + 1.0))} F{int(fz)}")
-    out += ["M106 S0", OV_END]
-    rep.time_s = t
-    return "\n".join(out) + "\n", n_layers, cur
-
-
-def _patch_header(lines, end_idx, rep, slot, extra_g, n_layers, t_add):
-    """Header lines and M73 progress / filament-change counters of the original part."""
-    out = []
-    t0 = None
-    for ln in lines[:300]:
-        m = re.match(r"; model printing time: .*; total estimated time: (?:(\d+)h )?(?:(\d+)m )?(\d+)s", ln)
-        if m:
-            t0 = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3))
-    e_total = rep.e_mm + rep.flush_mm
-    for i, ln in enumerate(lines[:end_idx]):
-        if ln.startswith("; ") and i < 300:
-            if ln.startswith("; total layer number:"):
-                ln = f"; total layer number: {n_layers + 1}"
-            elif ln.startswith("; total filament length [mm] :"):
-                ln = _add_at(ln, slot, e_total, "%.2f")
-            elif ln.startswith("; total filament volume [cm^3] :"):
-                ln = _add_at(ln, slot, e_total * FIL_AREA, "%.2f")
-            elif ln.startswith("; total filament weight [g] :"):
-                ln = _add_at(ln, slot, extra_g, "%.2f")
-            elif ln.startswith("; filament: "):
-                ids = sorted({int(v) for v in ln[12:].split(",") if v.strip()} | {slot})
-                ln = "; filament: " + ",".join(map(str, ids))
-            elif ln.startswith("; max_z_height:"):
-                top = max(p[0][:, 2].max() for p in rep.paths)
-                ln = f"; max_z_height: {max(float(ln.split(':')[1]), top):.2f}"
-            elif ln.startswith("; model printing time:") and t0 is not None:
-                ln = re.sub(r"total estimated time: .*", "total estimated time: " + _hms(t0 + t_add), ln)
-        elif ln.startswith("M73 P"):
-            m = re.match(r"M73 P(\d+) R(\d+)\s*$", ln)
-            if m and t0:
-                r = int(m.group(2)) + int(round(t_add / 60))
-                p = int(100 * (t0 + t_add - r * 60) / (t0 + t_add))
-                ln = f"M73 P{max(0, min(99, p))} R{r}"
-        elif ln.startswith("M73 E"):
-            m = re.match(r"M73 E(\d+)\s*$", ln)
-            if m:
-                ln = f"M73 E{int(m.group(1)) + 1}"
-        out.append(ln)
-    return out, t0
+        r_state, z_cur, pos = ret, float(xyz[-1, 2]), xyz[-1, :2]
+    z_safe = max(float(chk.travel_z.max()), z_cur + 1.0)
+    out.append(f"G1 Z{_f(z_safe)} F{fz}")
+    if final:
+        out += ["M106 S0", OV_END]
+    else:
+        if swap:
+            out += change(nxt, cur, z_safe, tc_count + 2)
+            r_state, z_safe = ret_tc, max(z_safe, zk + 3.0)
+        # back to where the slicer left the nozzle, in the state it expects
+        out += [f"G1 Z{_f(z_safe)} F{fz}", f"G1 X{_f(st['x'])} Y{_f(st['y'])} F{int(travel_speed * 60)}",
+                f"G1 Z{_f(st['z'])} F{fz}"]
+        dr = r_state - st["r"]
+        if abs(dr) > 1e-6:
+            out.append(f"G1 E{_f(dr)} F1800")
+        out += [f"M106 S{st['fan']}", f"M204 S{st['acc']}", f"G1 F{int(st['f'])}", OV_END]
+        t += 2 * (z_safe - st["z"]) / (fz / 60) + 300.0 / travel_speed
+    info["t"] += t
+    return out, info
 
 
 def _hms(s):
@@ -937,50 +1069,116 @@ def _add_at(line, slot, add, fmt):
     return head + ": " + ",".join(v)
 
 
-def _patch_slice_info(xml, plate, slot, cfg, add_m, add_g, t_add, n_layers, tray_id):
+def _patch_gcode(lines, add_mm, add_g, blocks, t_total, final, top, slot):
+    """Header (filament totals per slot, layers, time, max z), M73 P/R progress and M73 E (remaining
+    filament changes) of the assembled G-code. blocks = [(start line, time s)]."""
+    t0 = None
+    for ln in lines[:300]:
+        m = re.match(r"; model printing time: .*; total estimated time: (?:(\d+)h )?(?:(\d+)m )?(\d+)s", ln)
+        if m:
+            t0 = int(m.group(1) or 0) * 3600 + int(m.group(2) or 0) * 60 + int(m.group(3))
+    n_tc = sum(1 for ln in lines if _TC.match(ln))
+    e_left = n_tc
+    starts = sorted(blocks)
+    bi, added = 0, 0.0
+    out = []
+    for i, ln in enumerate(lines):
+        while bi < len(starts) and starts[bi][0] <= i:
+            added += starts[bi][1]
+            bi += 1
+        if i < 300 and ln.startswith("; "):
+            if ln.startswith("; total layer number:") and final:
+                ln = f"; total layer number: {int(ln.split(':')[1]) + 1}"
+            elif ln.startswith("; total filament length [mm] :"):
+                for s, v in add_mm.items():
+                    ln = _add_at(ln, s, v, "%.2f")
+            elif ln.startswith("; total filament volume [cm^3] :"):
+                for s, v in add_mm.items():
+                    ln = _add_at(ln, s, v * FIL_AREA, "%.2f")
+            elif ln.startswith("; total filament weight [g] :"):
+                for s, v in add_g.items():
+                    ln = _add_at(ln, s, v, "%.2f")
+            elif ln.startswith("; filament: "):
+                ids = sorted({int(v) for v in ln[12:].split(",") if v.strip()} | {slot})
+                ln = "; filament: " + ",".join(map(str, ids))
+            elif ln.startswith("; max_z_height:") and final:
+                ln = f"; max_z_height: {max(float(ln.split(':')[1]), top):.2f}"
+            elif ln.startswith("; model printing time:") and t0 is not None:
+                ln = re.sub(r"total estimated time: .*", "total estimated time: " + _hms(t0 + t_total), ln)
+        elif ln.startswith("M73 P") and t0:
+            m = re.match(r"M73 P(\d+) R(\d+)\s*$", ln)
+            if m:
+                r = int(m.group(2)) + int(round((t_total - added) / 60))
+                p = int(100 * (t0 + t_total - r * 60) / (t0 + t_total))
+                ln = f"M73 P{max(0, min(99, p))} R{r}"
+        elif ln.startswith("M73 E") and re.match(r"M73 E(\d+)\s*$", ln):
+            e_left -= 1
+            ln = f"M73 E{max(e_left, 0)}"
+        out.append(ln)
+    return out
+
+
+def _patch_slice_info(xml, plate, slot, cfg, add_m, add_g, t_add, layers, tray_id):
+    """prediction, weight, per-filament use (add_m / add_g: {slot: m / g}), the overlay filament entry and
+    the per-layer filament lists (``layers``: 0-based layers that get `slot`)."""
     m = re.search(rf'  <plate>\s*<metadata key="index" value="{plate}"/>.*?</plate>', xml, re.S)
     blk = m.group(0)
     blk = re.sub(r'(key="prediction" value=")(\d+)', lambda q: f"{q.group(1)}{int(q.group(2)) + int(t_add)}", blk)
-    blk = re.sub(r'(key="weight" value=")([\d.]+)', lambda q: f"{q.group(1)}{float(q.group(2)) + add_g:.2f}", blk)
-    fm = re.search(rf'<filament id="{slot}" [^>]*/>', blk)
-    if fm:
-        f = fm.group(0)
-        f = re.sub(r'used_m="([\d.]+)"', lambda q: f'used_m="{float(q.group(1)) + add_m:.2f}"', f)
-        f = re.sub(r'used_g="([\d.]+)"', lambda q: f'used_g="{float(q.group(1)) + add_g:.2f}"', f)
-        blk = blk.replace(fm.group(0), f)
-    else:
+    g_all = sum(add_g.values())
+    blk = re.sub(r'(key="weight" value=")([\d.]+)', lambda q: f"{q.group(1)}{float(q.group(2)) + g_all:.2f}", blk)
+    for s in sorted(add_m):
+        fm = re.search(rf'<filament id="{s}" [^>]*/>', blk)
+        if fm:
+            f = fm.group(0)
+            f = re.sub(r'used_m="([\d.]+)"', lambda q: f'used_m="{float(q.group(1)) + add_m[s]:.2f}"', f)
+            f = re.sub(r'used_g="([\d.]+)"', lambda q: f'used_g="{float(q.group(1)) + add_g[s]:.2f}"', f)
+            blk = blk.replace(fm.group(0), f)
+            continue
         colours = cfg_value(cfg, "filament_colour")
-        ftype = cfg_value(cfg, "filament_type")[slot - 1]
-        if tray_id is None:
-            t = re.search(r'tray_info_idx="([^"]*)"', blk)
-            tray_id = t.group(1) if t else ""
+        ftype = cfg_value(cfg, "filament_type")[s - 1]
+        tid = tray_id
+        if tid is None:
+            tm = re.search(r'tray_info_idx="([^"]*)"', blk)
+            tid = tm.group(1) if tm else ""
         nd = float(cfg_value(cfg, "nozzle_diameter")[0])
-        new = (f'<filament id="{slot}" tray_info_idx="{tray_id}" type="{ftype}" color="{colours[slot - 1]}" '
-               f'used_m="{add_m:.2f}" used_g="{add_g:.2f}" group_id="0" nozzle_diameter="{nd:.2f}" '
+        new = (f'<filament id="{s}" tray_info_idx="{tid}" type="{ftype}" color="{colours[s - 1]}" '
+               f'used_m="{add_m[s]:.2f}" used_g="{add_g[s]:.2f}" group_id="0" nozzle_diameter="{nd:.2f}" '
                f'volume_type="Standard" used_for_object="true" used_for_support="false" '
                f'total_load_time="30.00" total_unload_time="30.00"/>')
         fils = list(re.finditer(r'    <filament id="(\d+)" [^>]*/>\n', blk))
-        before = [f for f in fils if int(f.group(1)) > slot]
-        if before:
-            pos = before[0].start()
-        elif fils:
-            pos = fils[-1].end()
-        else:
-            pos = blk.index("  </plate>")
+        after = [f for f in fils if int(f.group(1)) > s]
+        pos = after[0].start() if after else (fils[-1].end() if fils else blk.index("  </plate>"))
         blk = blk[:pos] + "    " + new + "\n" + blk[pos:]
-    if "</layer_filament_lists>" in blk:
-        blk = blk.replace("    </layer_filament_lists>",
-                          f'      <layer_filament_list filament_list="{slot - 1}" '
-                          f'layer_ranges="{n_layers} {n_layers}" />\n'
-                          "    </layer_filament_lists>")
+    lm = re.search(r"( *)<layer_filament_lists>\n(.*?)\n( *)</layer_filament_lists>", blk, re.S)
+    if lm:
+        per = {}
+        for fl, a, b in re.findall(r'filament_list="([^"]*)" layer_ranges="(\d+) (\d+)"', lm.group(2)):
+            for n in range(int(a), int(b) + 1):
+                per[n] = {int(v) for v in fl.split()}
+        for n in layers:
+            per.setdefault(n, set()).add(slot - 1)
+        rows, ind = [], lm.group(1) + "  "
+        for n in sorted(per):
+            key = " ".join(map(str, sorted(per[n])))
+            if rows and rows[-1][2] == n - 1 and rows[-1][0] == key:
+                rows[-1][2] = n
+            else:
+                rows.append([key, n, n])
+        body = "\n".join(f'{ind}<layer_filament_list filament_list="{k}" layer_ranges="{a} {b}" />'
+                         for k, a, b in rows)
+        blk = blk.replace(lm.group(0), f"{lm.group(1)}<layer_filament_lists>\n{body}\n{lm.group(3)}"
+                                       "</layer_filament_lists>")
     return xml.replace(m.group(0), blk)
 
 
 def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=4, width=0.45, height=0.25,
                 tool=None, speed=20.0, travel_speed=200.0, fan=0.3, nozzle_temp=None, accel=1000, ds=0.25,
-                z_offset=0.0, min_piece=1.0, colour=None, tray_id=None, cell=0.1, max_air=0.6):
-    """Append a non-planar overlay pass in AMS slot `slot` (1-based) to plate `plate` of a sliced
-    *.gcode.3mf and write the result to out_path. Returns an OverlayReport. See the module docstring."""
+                z_offset=0.0, min_piece=1.0, colour=None, tray_id=None, cell=0.1, max_air=0.6, batches=None,
+                batch_margin=0.1, final_min=5.0):
+    """Add non-planar overlay passes in AMS slot `slot` (1-based) to plate `plate` of a sliced *.gcode.3mf
+    and write the result to out_path. ``batches``: None = one pass after the print; "auto" = passes during
+    the print at heights chosen so every line fits the toolhead window; or a list of Z (each rounded up to
+    a layer top). Returns an OverlayReport. See the module docstring."""
     tool = tool or Toolhead()
     with zipfile.ZipFile(gcode_3mf_in) as z:
         gname = f"Metadata/plate_{plate}.gcode"
@@ -995,38 +1193,85 @@ def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=4
         cols = cfg["filament_colour"].split(";")
         cols[slot - 1] = colour
         cfg["filament_colour"] = ";".join(cols)
-    bed = [tuple(map(float, p.split("x"))) for p in cfg.get("printable_area", "0x0,256x256").split(",")]
-    hf = rasterize_segments(extrusion_segments(lines[:end_idx]), cell, (max(p[0] for p in bed),
-                                                                        max(p[1] for p in bed)))
-    if surface_z is not None:
-        hf = hf.combine(surface_z)
-    rep = plan_paths(polylines, hf, tool, width, height, ds, z_offset, min_piece, max_air=max_air)
+    bedp = [tuple(map(float, p.split("x"))) for p in cfg.get("printable_area", "0x0,256x256").split(",")]
+    bed = (max(p[0] for p in bedp), max(p[1] for p in bedp))
+    seg = extrusion_segments(lines[:end_idx])
+    ins = layer_insertions(lines, end_idx)
+    where = {round(z, 4): (i, n) for z, i, n in ins[:-1]}
+    tops = [z for z, _, _ in ins]
+    if batches is None:
+        zs = [None]
+    elif isinstance(batches, str):
+        zs = "auto"
+    else:
+        zs = []
+        for zq in sorted(batches):
+            above = [t for t in tops if t >= zq - 1e-6]
+            z = None if not above or above[0] >= tops[-1] - 1e-6 else above[0]
+            if z not in zs:
+                zs.append(z)
+        zs = sorted(zs, key=lambda v: math.inf if v is None else v)
+    rep = plan_paths(polylines, seg, tool, width, height, zs, ds, z_offset, min_piece, max_air=max_air,
+                     batch_margin=batch_margin, cell=cell, bed=bed, surface_z=surface_z, final_min=final_min,
+                     layer_tops=tops)
     rep.slot = slot
     if not rep.paths:
         raise ValueError("no overlay path survived the collision check: " + rep.summary())
-    block, n_layers, _ = build_overlay_gcode(lines, end_idx, cfg, rep, slot, speed, travel_speed, fan,
-                                             nozzle_temp, accel)
-    e_total = rep.e_mm + rep.flush_mm
-    density = float(cfg_value(cfg, "filament_density")[slot - 1]) if "filament_density" in cfg else DENSITY_DEFAULT
-    grams = e_total * FIL_AREA * density / 1000
-    head, t0 = _patch_header(lines, end_idx, rep, slot, grams, n_layers, rep.time_s)
-    block = block.rstrip("\n").split("\n")
-    if t0:
-        t1 = t0 + rep.time_s
-        block.insert(1, f"M73 P{min(99, int(100 * t0 / t1))} R{int(round(rep.time_s / 60))}")
-    tail = lines[end_idx:]
-    # the end G-code first lifts to max_layer_z + 0.8 (rendered for the original top) and then moves
-    # sideways to the cutter / parking position: keep that lift above the overlay beads as well
+    # one G-code block per pass that has paths
+    passes = []
+    for k, zk in enumerate(rep.batch_z):
+        paths = [p for p in rep.paths if p[3] == k]
+        if paths:
+            idx, n = (end_idx, ins[-1][2]) if zk is None else where[round(zk, 4)]
+            passes.append((idx, n, k, zk))
+    states = _states(lines, [p[0] for p in passes])
+    tc_orig = np.cumsum([0] + [1 if _TC.match(ln) else 0 for ln in lines])
+    rep.toolchanges_before = int(tc_orig[-1])
+    pieces, prev, inserted, t_total = [], 0, 0, 0.0
+    add_mm, blocks_t, layers, rep.passes = {}, [], [], []
+    for idx, n, k, zk in passes:
+        final = zk is None
+        paths = [p for p in rep.paths if p[3] == k]
+        st = states[idx]
+        z_layer = ins[-1][0] if final else zk
+        blk, info = _pass_gcode(cfg, st, k, z_layer, final, paths, rep.checkers[k], slot,
+                                int(tc_orig[idx]) + inserted, n, height, speed, travel_speed, fan, nozzle_temp,
+                                accel)
+        pieces += lines[prev:idx]
+        blocks_t.append((len(pieces), info["t"]))
+        pieces += blk
+        prev = idx
+        inserted += info["changes"]
+        t_total += info["t"]
+        add_mm[slot] = add_mm.get(slot, 0.0) + info["e"]
+        for s, v in info["flush"].items():
+            add_mm[s] = add_mm.get(s, 0.0) + v
+        layers.append(n)
+        rep.e_mm += info["e"]
+        rep.flush_mm += sum(info["flush"].values())
+        rep.travel_mm += info["travel"]
+        rep.passes.append({"z": z_layer, "final": final, "layer": n, "paths": len(paths),
+                           "mm": float(sum(_seg_len(p[0]).sum() for p in paths)), "changes": info["changes"]})
+    tail = lines[prev:]
+    final = any(p["final"] for p in rep.passes)
     top = max(p[0][:, 2].max() for p in rep.paths)
-    for i, ln in enumerate(tail[:40]):
-        m = re.match(r"^(G[01] Z)([\d.]+)(.*)$", ln)
-        if m:
-            if float(m.group(2)) < top + 0.8:
-                tail[i] = f"{m.group(1)}{_f(top + 0.8)}{m.group(3)} ; raised above the overlay"
-            break
-    new_lines = head + block + tail
+    if final:
+        # the end G-code first lifts to max_layer_z + 0.8 (rendered for the original top) and then moves
+        # sideways to the cutter / parking position: keep that lift above the overlay beads as well
+        for i, ln in enumerate(tail[:40]):
+            m = re.match(r"^(G[01] Z)([\d.]+)(.*)$", ln)
+            if m:
+                if float(m.group(2)) < top + 0.8:
+                    tail[i] = f"{m.group(1)}{_f(top + 0.8)}{m.group(3)} ; raised above the overlay"
+                break
+    rep.time_s = t_total
+    rep.toolchanges_after = rep.toolchanges_before + inserted
+    dens = cfg_value(cfg, "filament_density") if "filament_density" in cfg else None
+    add_g = {s: v * FIL_AREA * (float(dens[s - 1]) if dens else DENSITY_DEFAULT) / 1000 for s, v in add_mm.items()}
+    new_lines = _patch_gcode(pieces + tail, add_mm, add_g, blocks_t, t_total, final, top, slot)
     gcode = "\n".join(new_lines).encode("utf-8")
     md5 = hashlib.md5(gcode).hexdigest().upper()
+    seq_tc = [int(m.group(1)) + 1 for ln in new_lines if (m := _TC.match(ln))]
     with zipfile.ZipFile(gcode_3mf_in) as zin, zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zout:
         for item in zin.infolist():
             name = item.filename
@@ -1036,15 +1281,20 @@ def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=4
             elif name == gname + ".md5":
                 data = md5.encode()
             elif name == "Metadata/slice_info.config":
-                data = _patch_slice_info(data.decode(), plate, slot, cfg, e_total / 1000, grams, rep.time_s,
-                                         n_layers, tray_id).encode()
+                data = _patch_slice_info(data.decode(), plate, slot, cfg, {s: v / 1000 for s, v in add_mm.items()},
+                                         add_g, t_total, layers, tray_id).encode()
             elif name == "Metadata/filament_sequence.json":
                 d = json.loads(data)
                 key = f"plate_{plate}"
                 if key in d:
-                    d[key].setdefault("sequence", []).append(slot)
+                    seq = d[key].get("sequence", [])
+                    if len(seq) == rep.toolchanges_before + 1:
+                        seq = seq[:1] + seq_tc          # first filament + one entry per change
+                    else:
+                        seq = seq + [slot]
+                    d[key]["sequence"] = seq
                     if "nozzle_sequence" in d[key]:
-                        d[key]["nozzle_sequence"].append(0)
+                        d[key]["nozzle_sequence"] = [0] * len(seq)
                 data = json.dumps(d, separators=(",", ":")).encode()
             elif name == f"Metadata/plate_{plate}.json":
                 d = json.loads(data)
@@ -1063,14 +1313,60 @@ def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=4
                 d["filament_colour"][slot - 1] = colour
                 data = json.dumps(d, indent=4).encode()
             zout.writestr(item, data)
-    rep.grams = grams
+    rep.grams = sum(add_g.values())
     return rep
 
 
 # --- validation --------------------------------------------------------------------------------------
+def move_samples(lines, start=0, step=0.1):
+    """Nozzle tip positions every <= step mm along every move (G0-G3, arcs linearised, G90/G91) at or
+    after line `start` (state tracked from the top): (N, 3) xyz and (N,) line index."""
+    x = y = z = 0.0
+    rel = False
+    sg = array("d")
+    for i, ln in enumerate(lines):
+        s = ln.lstrip()
+        if not s or s[0] == ";":
+            continue
+        if s.startswith("G91"):
+            rel = True
+            continue
+        if s.startswith("G90"):
+            rel = False
+            continue
+        if not s.startswith(_MOVE):
+            continue
+        w = _words(s)
+        nx_ = x + w.get("X", 0.0) if rel else w.get("X", x)
+        ny_ = y + w.get("Y", 0.0) if rel else w.get("Y", y)
+        nz = z + w.get("Z", 0.0) if rel else w.get("Z", z)
+        if i >= start:
+            if s[:3] in ("G2 ", "G3 ") and ("I" in w or "J" in w):
+                ww = dict(w, X=nx_, Y=ny_)
+                pts = _arc_points(x, y, ww, s[:3] == "G2 ")
+                zs = np.linspace(z, nz, len(pts) + 1)
+                px, py, pz = x, y, z
+                for (qx, qy), qz in zip(pts, zs[1:]):
+                    sg.extend((px, py, pz, qx, qy, qz, i))
+                    px, py, pz = qx, qy, qz
+            else:
+                sg.extend((x, y, z, nx_, ny_, nz, i))
+        x, y, z = nx_, ny_, nz
+    if not len(sg):
+        return np.zeros((0, 3)), np.zeros(0, int)
+    s = np.frombuffer(sg, dtype=np.float64).reshape(-1, 7)
+    ln = np.hypot(s[:, 3] - s[:, 0], s[:, 4] - s[:, 1])
+    n = np.maximum(np.ceil(ln / step).astype(np.int64), 1) + 1
+    k = np.repeat(np.arange(len(s)), n)
+    t = (np.arange(n.sum()) - np.repeat(np.cumsum(n) - n, n)) / np.repeat(n - 1, n)
+    xyz = s[k, 0:3] + (s[k, 3:6] - s[k, 0:3]) * t[:, None]
+    return xyz, s[k, 6].astype(np.int64)
+
+
 def validate(gcode_3mf, plate=1, png=None, tool=None, report=None, height=None, cell=0.1):
-    """Parse a plate with an overlay: md5, tool changes, overlay length, clearances. Optional PNG plot
-    (heightmap with overlay paths, path profile, XZ side view). Returns a dict."""
+    """Parse a plate with overlay passes: md5, tool changes, overlay length, clearances of every pass
+    against what was printed before it, and every later move (extrusion, travel, tool change) against the
+    beads already drawn. Optional PNG plot. Returns a dict."""
     tool = tool or Toolhead()
     with zipfile.ZipFile(gcode_3mf) as z:
         raw = z.read(f"Metadata/plate_{plate}.gcode")
@@ -1079,68 +1375,115 @@ def validate(gcode_3mf, plate=1, png=None, tool=None, report=None, height=None, 
         si = z.read("Metadata/slice_info.config").decode()
     lines = raw.decode("utf-8").split("\n")
     cfg = parse_config(lines)
-    tcs = [int(m.group(1)) for ln in lines if (m := re.match(r"^M620 S(\d+)A\s*$", ln))]
+    tcs = [int(m.group(1)) for ln in lines if (m := _TC.match(ln))]
     m73e = [int(m.group(1)) for ln in lines if (m := re.match(r"^M73 E(\d+)\s*$", ln))]
-    try:
-        a = next(i for i, ln in enumerate(lines) if ln.startswith(OV_START))
-        b = next(i for i, ln in enumerate(lines) if ln.startswith(OV_END))
-    except StopIteration:
-        raise ValueError("no overlay block in this plate")
+    starts = [i for i, ln in enumerate(lines) if ln.startswith(OV_START)]
+    ends = [i for i, ln in enumerate(lines) if ln.startswith(OV_END)]
+    if not starts or len(starts) != len(ends):
+        raise ValueError("no / unbalanced overlay blocks in this plate")
     if height is None:
-        height = float(next(ln.split(":")[1] for ln in lines[a:b] if ln.startswith("; LAYER_HEIGHT:")))
-    bed = [tuple(map(float, p.split("x"))) for p in cfg.get("printable_area", "0x0,256x256").split(",")]
-    hf = rasterize_segments(extrusion_segments(lines[:a]), cell, (max(p[0] for p in bed), max(p[1] for p in bed)))
-    chk = _Checker(hf, tool, 0.0)
-    # overlay moves
-    x = y = zc = 0.0
-    paths, cur, travel_pts, travel_z = [], None, [], []
-    for ln in lines[a:b]:
-        if not ln.startswith("G1 "):
+        lh = [float(ln.split(":")[1]) for a in starts for ln in lines[a:a + 4] if ln.startswith("; LAYER_HEIGHT:")]
+        height = lh[0] if lh else (report.height if report else 0.25)
+    bedp = [tuple(map(float, p.split("x"))) for p in cfg.get("printable_area", "0x0,256x256").split(",")]
+    bed = (max(p[0] for p in bedp), max(p[1] for p in bedp))
+    paths, batch_of, pts_all, gaps, cones, bodies, tclear = [], [], [], [], [], [], []
+    # bead_pts: x, y, top, line the bead exists from, end line of its pass
+    bead_pts, last_hf, pass_z, wmax = [], None, [], 0.0
+    for k, (a, b) in enumerate(zip(starts, ends)):
+        m = re.search(r"after z=([\d.]+)", lines[a])
+        pass_z.append(float(m.group(1)) if m else float("nan"))
+        hf = rasterize_segments(extrusion_segments(lines[:a], stop=(END_MARK,)), cell, bed)
+        last_hf = hf
+        chk = _Checker(hf, tool, 0.0)
+        st = _states(lines, [a])[a]
+        x, y, zc = st["x"], st["y"], st["z"]
+        cur, mine, w_now, in_tc = None, [], 0.45, False
+        travel_line = np.zeros(b, bool)
+        for i in range(a, b):
+            ln = lines[i]
+            if _TC.match(ln):
+                in_tc = True                              # the printer's change block: not ours to parse
+            elif ln.startswith("M621 S"):
+                in_tc = False
+            if in_tc:
+                continue
+            if ln.startswith("; LINE_WIDTH:"):
+                w_now = float(ln.split(":")[1])
+            if not ln.startswith("G1 "):
+                continue
+            w = _words(ln)
+            nx_, ny_, nz = w.get("X", x), w.get("Y", y), w.get("Z", zc)
+            if w.get("E", 0) > 0 and ("X" in w or "Y" in w):
+                if cur is None:
+                    cur = [(x, y, zc)]
+                cur.append((nx_, ny_, nz))
+            else:
+                if cur is not None and ("X" in w or "Y" in w or "Z" in w):
+                    p = np.array(cur)
+                    mine.append((p, w_now))
+                    wmax = max(wmax, w_now)
+                    q = _resample(p, 0.1)
+                    bead_pts.append(np.column_stack([q, np.full(len(q), i), np.full(len(q), b)]))
+                    cur = None
+                travel_line[i] = "X" in w or "Y" in w
+            x, y, zc = nx_, ny_, nz
+        if cur is not None:
+            raise ValueError(f"overlay pass {k + 1} ends while extruding")
+        if not mine:
             continue
-        w = _words(ln)
-        nx_, ny_, nz = w.get("X", x), w.get("Y", y), w.get("Z", zc)
-        if w.get("E", 0) > 0 and ("X" in w or "Y" in w):
-            if cur is None:
-                cur = [(x, y, zc)]
-            cur.append((nx_, ny_, nz))
-        else:
-            if cur is not None and ("X" in w or "Y" in w or "Z" in w):
-                paths.append(np.array(cur))
-                cur = None
-            if "X" in w or "Y" in w:
-                n = max(2, int(np.hypot(nx_ - x, ny_ - y) / (0.5 * cell)) + 2)
-                travel_pts.append(np.column_stack([np.linspace(x, nx_, n), np.linspace(y, ny_, n)]))
-                travel_z.append(np.full(n, nz))
-        x, y, zc = nx_, ny_, nz
-    if cur is not None:
-        paths.append(np.array(cur))
-    pts = np.vstack([_resample(p, 0.25) for p in paths])
-    # air between the bead bottom (tip - height) and the printed surface under the nozzle centre
-    gap = pts[:, 2] - height - hf.at(pts[:, :2])
-    cone, body = chk.clearance(pts[:, :2], pts[:, 2])
-    on = hf.at(pts[:, :2]) > 0.05
-    if travel_pts:
-        tp, tz = np.vstack(travel_pts), np.concatenate(travel_z)
-        travel_clear = float((tz - (hf.at(tp, chk.travel_z_exact) - tool.margin_travel)).min())
-    else:
-        travel_clear = float("nan")
+        pts = np.vstack([_resample(p, 0.25) for p, _ in mine])
+        gaps.append(pts[:, 2] - height - hf.at(pts[:, :2]))
+        c, bd = chk.clearance(pts[:, :2], pts[:, 2])
+        cones.append(c)
+        bodies.append(bd)
+        txyz, tli = move_samples(lines[:b], a, step=0.5 * cell)
+        sel = travel_line[tli]
+        if sel.any():
+            tp, tz = txyz[sel], txyz[sel, 2]
+            tclear.append(float((tz - (hf.at(tp[:, :2], chk.travel_z_exact) - tool.margin_travel)).min()))
+        pts_all.append(pts)
+        paths += [p for p, _ in mine]
+        batch_of += [k] * len(mine)
+    # every move after a bead was drawn (later paths of the same pass, travel, tool changes, later layers)
+    # against that bead: nozzle tip within half a bead + tip radius of its centre line must be above its top
+    bp = np.vstack(bead_pts)
+    xyz, li = move_samples(lines, int(bp[:, 3].min()) + 1, step=0.1)
+    near = xyz[:, 2] < bp[:, 2].max() + 2.0
+    xyz, li = xyz[near], li[near]
+    r = wmax / 2 + tool.tip_radius
+    pairs = cKDTree(bp[:, :2]).sparse_distance_matrix(cKDTree(xyz[:, :2]), r, output_type="ndarray")
+    pb, ps = pairs["i"], pairs["j"]
+    later = li[ps] > bp[pb, 3]
+    pb, ps = pb[later], ps[later]
+    cl = xyz[ps, 2] - bp[pb, 2]
+    same = li[ps] < bp[pb, 4]
+    later_min = float(cl.min()) if len(cl) else float("inf")
+    later_hits = int((cl < -1e-6).sum())
+    own_hits = int((cl[same] < -1e-6).sum())
+    pts = np.vstack(pts_all)
+    gap, cone, body = np.concatenate(gaps), np.concatenate(cones), np.concatenate(bodies)
     length = float(sum(_seg_len(p).sum() for p in paths))
     info = {
-        "md5_ok": md5_ok, "toolchanges": len(tcs), "toolchange_slots": tcs[-3:],
+        "md5_ok": md5_ok, "toolchanges": len(tcs), "toolchange_slots": tcs,
         "m73_e_ok": m73e == list(range(len(tcs) - 1, -1, -1)),
+        "passes": len(set(batch_of)), "pass_z": pass_z,
+        "pass_mm": [float(sum(_seg_len(p).sum() for p, kk in zip(paths, batch_of) if kk == k))
+                    for k in range(len(starts))],
         "overlay_paths": len(paths), "overlay_mm": length,
         "dropped_mm": report.length_dropped if report else None,
         "min_clear_cone": float(cone.min()), "min_clear_body": float(body.min()),
-        "min_clear_travel": travel_clear,
-        "gap_min": float(gap.min()), "gap_max": float(gap.max()), "points_off_part": int((~on).sum()),
+        "min_clear_travel": min(tclear) if tclear else float("nan"),
+        "gap_min": float(gap.min()), "gap_max": float(gap.max()),
+        "later_moves_min_clear": later_min, "later_moves_hits": later_hits,
+        "same_pass_hits": own_hits,
         "slice_info_has_slot": bool(re.search(rf'<filament id="{tcs[-1] + 1 if tcs else 0}" ', si)),
     }
     if png:
-        _plot(png, hf, paths, report, info, pts, height)
+        _plot(png, last_hf, paths, batch_of, pass_z, report, info, pts, height)
     return info
 
 
-def _plot(png, hf, paths, report, info, pts, height):
+def _plot(png, hf, paths, batch_of, pass_z, report, info, pts, height):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -1153,13 +1496,20 @@ def _plot(png, hf, paths, report, info, pts, height):
     sub = hf.z[sl]
     ext = (x0 + sl[1].start * hf.cell, x0 + sl[1].stop * hf.cell, y0 + sl[0].start * hf.cell,
            y0 + sl[0].stop * hf.cell)
+    cmap = plt.get_cmap("tab10")
+    colours = [cmap(i % 10) for i in range(len(pass_z))] if len(pass_z) > 1 else ["#111111"]
     fig = plt.figure(figsize=(15, 10), dpi=110)
     gs = fig.add_gridspec(2, 2, width_ratios=(1.15, 1), height_ratios=(1, 1))
     ax = fig.add_subplot(gs[:, 0])
     im = ax.imshow(sub, origin="lower", extent=ext, cmap="Greens", vmin=0)
     fig.colorbar(im, ax=ax, shrink=0.6, label="printed surface z (mm, from G-code)")
-    for i, p in enumerate(paths):
-        ax.plot(p[:, 0], p[:, 1], color="#111111", lw=1.6, label="overlay (printed)" if i == 0 else None)
+    seen = set()
+    for p, k in zip(paths, batch_of):
+        lab = None
+        if k not in seen:
+            lab = f"pass {k + 1}: after z = {pass_z[k]:.2f} mm" if len(pass_z) > 1 else "overlay (printed)"
+            seen.add(k)
+        ax.plot(p[:, 0], p[:, 1], color=colours[k], lw=1.8, label=lab)
     if report:
         style = {"collision": ("#d62728", "dropped (toolhead collision)"),
                  "off_part": ("#ff7f0e", "dropped (off part / over an edge)"),
@@ -1167,13 +1517,13 @@ def _plot(png, hf, paths, report, info, pts, height):
         seen = set()
         for d, why in report.dropped:
             col, lab = style[why]
-            ax.plot(d[:, 0], d[:, 1], color=col, lw=1.6, ls="--", label=None if why in seen else lab)
+            ax.plot(d[:, 0], d[:, 1], color=col, lw=1.4, ls=":", label=None if why in seen else lab)
             seen.add(why)
     ax.set_aspect("equal")
     ax.set_xlabel("bed X (mm)")
     ax.set_ylabel("bed Y (mm)")
     ax.legend(loc="upper left", fontsize=8)
-    ax.set_title("Top view: overlay paths on the sliced surface")
+    ax.set_title("Top view: overlay paths on the sliced surface, coloured by pass")
     # profile along the longest path
     ax2 = fig.add_subplot(gs[0, 1])
     k = int(np.argmax([_seg_len(p).sum() for p in paths]))
@@ -1181,7 +1531,7 @@ def _plot(png, hf, paths, report, info, pts, height):
     s = np.r_[0, np.cumsum(_seg_len(p))]
     surf = hf.at(p[:, :2])
     ax2.fill_between(s, 0, surf, color="#a6d8a0", step="mid", label="printed surface under the path")
-    ax2.plot(s, p[:, 2] - height, color="#111111", lw=1.2, label="overlay bead bottom (tip - height)")
+    ax2.plot(s, p[:, 2] - height, color=colours[batch_of[k]], lw=1.2, label="overlay bead bottom (tip - height)")
     ax2.plot(s, p[:, 2], color="#555555", lw=0.8, ls=":", label="nozzle tip")
     ax2.set_xlabel("distance along the longest path (mm)")
     ax2.set_ylabel("z (mm)")
@@ -1193,16 +1543,23 @@ def _plot(png, hf, paths, report, info, pts, height):
     sil = sub.max(axis=0)
     xs = ext[0] + (np.arange(sub.shape[1]) + 0.5) * hf.cell
     ax3.fill_between(xs, 0, sil, color="#a6d8a0", label="printed part, max over Y (silhouette)")
-    ax3.scatter(pts[:, 0], pts[:, 2], s=1, color="#111111", label="overlay nozzle tip")
+    for p, kk in zip(paths, batch_of):
+        q = _resample(p, 0.25)
+        ax3.scatter(q[:, 0], q[:, 2], s=1, color=colours[kk])
+    for kk, zk in enumerate(pass_z):
+        if len(pass_z) > 1:
+            ax3.axhline(zk, color=colours[kk], lw=0.8, ls="--")
     ax3.set_xlabel("bed X (mm)")
     ax3.set_ylabel("z (mm)")
     ax3.legend(fontsize=8, loc="upper left")
-    ax3.set_title("Side view (XZ)")
-    txt = (f"tool changes {info['toolchanges']} (M73 E ok: {info['m73_e_ok']}), md5 ok: {info['md5_ok']}\n"
+    ax3.set_title("Side view (XZ): nozzle tip per pass, dashed = height the pass runs at")
+    txt = (f"tool changes {info['toolchanges']} (M73 E ok: {info['m73_e_ok']}), md5 ok: {info['md5_ok']}, "
+           f"{info['passes']} pass(es) after z = " + ", ".join(f"{z:.2f}" for z in pass_z) + "\n"
            f"overlay {info['overlay_paths']} paths, {info['overlay_mm']:.0f} mm"
            + (f", dropped {info['dropped_mm']:.0f} mm" if info["dropped_mm"] is not None else "")
            + f"\nmin clearance: cone {info['min_clear_cone']:.2f}, body {info['min_clear_body']:.2f}, "
-           f"travel {info['min_clear_travel']:.2f} mm; "
+           f"travel {info['min_clear_travel']:.2f} mm; later moves above beads: min "
+           f"{info['later_moves_min_clear']:.2f} mm, hits {info['later_moves_hits']}; "
            f"air under bead centre {info['gap_min']:.2f}..{info['gap_max']:.2f} mm")
     fig.suptitle(txt, fontsize=10, x=0.01, ha="left")
     fig.tight_layout(rect=(0, 0, 1, 0.93))

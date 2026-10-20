@@ -212,11 +212,16 @@ def main():
         (bb, m_item)
     polylines = [(to_bed(p, m), None) for p in overlay_lines()]
 
-    for tag, tool in (("", Toolhead()), ("_cone_only", Toolhead(body=((35.0, 35.0, 20.0),)))):
+    # main output: passes during the print (measured P2S toolhead); comparison: one pass at the end
+    tool = Toolhead()
+    for tag, batches in (("", "auto"), ("_end_only", None)):
         dst = os.path.join(OUT, f"{NAME}{tag}.gcode.3mf")
         rep = add_overlay(sliced, dst, 1, polylines, slot=BLACK, width=0.45, height=0.25, tool=tool,
-                          colour=COLOURS[BLACK - 1], tray_id=FILAMENT_ID)
+                          colour=COLOURS[BLACK - 1], tray_id=FILAMENT_ID, batches=batches)
         print(f"{os.path.basename(dst)}: {rep.summary()}")
+        for p in rep.passes:
+            print(f"  pass after z={p['z']:.2f} (layer {p['layer']}{', final' if p['final'] else ''}): "
+                  f"{p['paths']} paths, {p['mm']:.1f} mm, {p['changes']} tool changes")
         png = os.path.join(REN, f"{NAME}{tag}_validation.png")
         info = validate(dst, 1, png=png, tool=tool, report=rep)
         print("  validate:", ", ".join(f"{k}={v:.2f}" if isinstance(v, float) else f"{k}={v}"
