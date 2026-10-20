@@ -692,20 +692,19 @@ def neck_width(mask, cell):
 
 
 def seam_edges(plate, tile, country, land):
-    """{(a, b): {type: edges}} for every plate pair: 'border' (both land, different country),
-    'graticule' (between plan tiles), 'coast' (land-only plate along the coast), 'corner' (rest)."""
+    """{(a, b): {type: edges}} for every plate pair: 'border' (both land, different country: drawn as the
+    border line), 'invisible' (land on a side otherwise: no black line, welded from the back), 'graticule'
+    (ocean, between plan tiles), 'corner' (ocean, rest)."""
     out = {}
-    coast = ndimage.binary_dilation(~land, iterations=12) & land
     for sa, sb in ((np.s_[:, :-1], np.s_[:, 1:]), (np.s_[:-1, :], np.s_[1:, :])):
         pa, pb = plate[sa], plate[sb]
         m = (pa != pb) & (pa > 0) & (pb > 0)
         ca, cb, la, lb = country[sa][m], country[sb][m], land[sa][m], land[sb][m]
-        typ = np.where(la & lb & (ca != cb), 0, np.where(tile[sa][m] != tile[sb][m], 1,
-                       np.where(coast[sa][m] | coast[sb][m], 2, 3)))
+        typ = np.where(la & lb & (ca != cb), 0, np.where(la | lb, 2, np.where(tile[sa][m] != tile[sb][m], 1, 3)))
         key = np.minimum(pa[m], pb[m]).astype(np.int64) * 100000 + np.maximum(pa[m], pb[m]) * 10 + typ
         for kk, n in zip(*np.unique(key, return_counts=True)):
             pair = (int(kk // 100000), int(kk // 10 % 10000))
-            out.setdefault(pair, {})[("border", "graticule", "coast", "corner")[kk % 10]] = int(n)
+            out.setdefault(pair, {})[("border", "graticule", "invisible", "corner")[kk % 10]] = int(n)
     return out
 
 

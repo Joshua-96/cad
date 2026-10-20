@@ -829,8 +829,9 @@ def volume(v, f):
 
 # --- black lines ------------------------------------------------------------------
 def plate_lines(plate, country, lakes, lon, lat):
-    """Black centrelines per plate: seams, map outline, country borders (BORDER_W), lake shores (0.5 mm),
-    GRATICULE lines on the ocean. Returns {plate: [(xy, width, kind)]}, max deviation (mm)."""
+    """Black centrelines per plate: ocean seams, map outline, country borders (BORDER_W), lake shores (0.5 mm),
+    GRATICULE lines on the ocean. Seams over land are drawn only where they follow a border.
+    Returns {plate: [(xy, width, kind)]}, max deviation (mm)."""
     land = country > 0
     ids, cnt = np.unique(country[land], return_counts=True)
     micro = np.isin(country, ids[cnt * CELL ** 2 < MICRO_STATE])
@@ -847,14 +848,16 @@ def plate_lines(plate, country, lakes, lon, lat):
     grat_wet = np.where(plate > 0, np.where(land & ~small, 1, 2), 0)
 
     def cond(pa, ca, la, ga, wa, ta, pb, cb, lb, gb, wb, tb):
-        return ((pa > 0) | (pb > 0)) & ((pa != pb) | ((wa == 1) & (wb == 1) & ((ca != cb) | (la != lb)))
-                                        | ((ta == 2) & (tb == 2) & (ga != gb)))
+        # seams are black only over the ocean; on land a seam is a border line or invisible
+        return (((pa == 0) != (pb == 0)) | ((pa > 0) & (pb > 0) & (wa == 2) & (wb == 2) & (pa != pb))
+                | ((wa == 1) & (wb == 1) & ((ca != cb) | (la != lb)))
+                | ((ta == 2) & (tb == 2) & (ga != gb)))
     pp, cp, lp, wp = (np.pad(r, 1).ravel() for r in (plate, country, lakes, wet))
 
     def kind(a, b):
         both = (wp[a] == 1) & (wp[b] == 1)
-        return np.select([(pp[a] == 0) | (pp[b] == 0), pp[a] != pp[b], both & (cp[a] != cp[b]),
-                          both & (lp[a] != lp[b])], [4, 1, 2, 3], 5)
+        return np.select([(pp[a] == 0) | (pp[b] == 0), both & (cp[a] != cp[b]), both & (lp[a] != lp[b]),
+                          pp[a] != pp[b]], [4, 2, 3, 1], 5)
 
     def width(a, b):
         return np.where(kind(a, b) == 3, GAP_CELLS * CELL, BORDER_W)
@@ -1130,17 +1133,21 @@ def main(argv=None):
     # partition
     steep_m = (ndimage.maximum_filter(elev, 9) - ndimage.minimum_filter(elev, 9)) > 600
     tiles, _ = WP.plan(GRID, lon, lat, land, ocean, high, steep_m, LAT_MIN)
-    tile, plate = WP.plate_raster(GRID, tiles, lon, lat, country, inside, log=log)
+    lakes, rivers = water_rasters(land)
+    tile, plate = WP.plate_raster(GRID, tiles, lon, lat, country, inside, elev=elev, water=(lakes > 0) | rivers,
+                                  log=log)
     ids = [int(k) for k in np.unique(plate[plate > 0])]
     white = {k: bool(tiles[k - 1]["white"]) for k in ids}
     log(f"plan: {len(ids)} plates, white plates {[k for k in ids if white[k]]}")
 
     # heights, lines, names
-    lakes, rivers = water_rasters(land)
     lake = lakes > 0
     zcell, low = cell_heights(land, elev, lakes, rivers)
     band_z = [snap_layer(float(elev_to_z(e))) for e in BAND_ELEV]
     lines, dev = plate_lines(plate, country, lakes, lon, lat)
+    wet_lines = rasterize_lines([it for v in lines.values() for it in v if it[2] in (1, 5)], 1)
+    inland = ndimage.binary_erosion(land, iterations=2)
+    log(f"black seam/graticule cells over land (>0.5 mm from the coast): {int((wet_lines & inland).sum())}")
     borders = line_cells(country, land, BORDER_CELLS) | line_cells(plate, plate > 0, BORDER_CELLS)
     coast = land & ndimage.binary_dilation(~land)
     free = land & ~ndimage.binary_dilation(borders | lake | rivers | coast, iterations=GAP_CELLS)
@@ -1467,7 +1474,7 @@ def render_overview(plate, land, ocean, seams, tile, country, info, anchors, ids
         pa, pb = plate[sa], plate[sb]
         mm = (pa != pb) & (pa > 0) & (pb > 0)
         typ = np.where(land[sa] & land[sb] & (country[sa] != country[sb]), 1,
-                       np.where(tile[sa] != tile[sb], 2, np.where(land[sa] | land[sb], 3, 4)))
+                       np.where(land[sa] | land[sb], 3, np.where(tile[sa] != tile[sb], 2, 4)))
         st[sa][mm] = typ[mm]
         st[sb][mm] = typ[mm]
     st = ndimage.grey_dilation(st, size=5)
@@ -1496,7 +1503,8 @@ def render_overview(plate, land, ocean, seams, tile, country, info, anchors, ids
     ax.plot(*outline_mm().T, "k-", lw=1)
     handles = [Line2D([], [], color=c, lw=4) for c in cols.values()] + \
         [Line2D([], [], ls="", marker="o", ms=10, mfc="#e8002d", mec="black")]
-    ax.legend(handles, ["Naht: Landesgrenze", "Naht: Gradnetz", "Naht: Küste / Land (sonst)",
+    ax.legend(handles, ["Naht: Landesgrenze (schwarze Grenzlinie)", "Naht: Gradnetz (Meer, schwarz)",
+                        "Naht: unsichtbar (Land / Küste, keine Linie)",
                         "Naht: Ecke (gerade abgeschnitten) / Meer", "M5-Einschmelzmutter"],
               loc="upper left", fontsize=11)
     n_ins = sum(len(v) for v in anchors.values())
