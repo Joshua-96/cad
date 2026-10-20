@@ -799,9 +799,6 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
                 continue
             pts = p["pts"]
             tip = np.maximum(p["tip"], chk.contact(pts) + height + z_offset)     # earlier beads raise it
-            # G-code Z is linear between samples: at a layer step stay on the high side one sample longer,
-            # so the nozzle never cuts the step between two samples
-            tip = ndimage.maximum_filter1d(tip, 3, mode="wrap" if p["closed"] else "nearest")
             elig = np.ones(len(pts), bool) if zk is None else tip <= zk - batch_margin
             cone, body = chk.clearance(pts, tip)
             mid, tip_m = 0.5 * (pts[:-1] + pts[1:]), 0.5 * (tip[:-1] + tip[1:])
@@ -1722,6 +1719,11 @@ def validate(gcode_3mf, plate=1, png=None, tool=None, report=None, height=None, 
         "slice_info_has_slot": bool(re.search(rf'<filament id="{tcs[-1] + 1 if tcs else 0}" ', si)),
     }
     if png:
+        # the print without the overlay beads (they would hide the air under them in the profile)
+        plain = list(lines)
+        for a, b in zip(starts, ends):
+            plain[a:b + 1] = [";"] * (b + 1 - a)
+        last_hf = rasterize_segments(extrusion_segments(plain), cell, bed)
         _plot(png, last_hf, paths, batch_of, pass_z, report, info, pts, height)
     return info
 
