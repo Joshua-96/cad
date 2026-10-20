@@ -612,6 +612,7 @@ def to_bed(xy, matrix):
 class OverlayReport:
     paths: list = field(default_factory=list)       # kept: (N x 4 [x, y, tip z, bead h], width, closed)
     dropped: list = field(default_factory=list)     # (xy (N, 2), "collision" | "off_part" | "short")
+    drop_info: list = field(default_factory=list)   # per dropped piece: why (cone / body / ...), mm, ends, slope
     length_in: float = 0.0
     length_kept: float = 0.0
     dropped_collision: float = 0.0                  # toolhead model would hit the print
@@ -659,12 +660,14 @@ def _seg_len(p):
 class _Checker:
     """Per-point clearance of the toolhead model against the height field."""
 
-    def __init__(self, hf, tool, ds):
+    def __init__(self, hf, tool, ds, travel=True):
         self.hf, self.tool, self.ds = hf, tool, ds
         self.r_contact = tool.tip_radius + 0.5 * ds    # linear Z between samples ds apart stays above
         dy, dx, d = hf.offsets(tool.tip_radius, tool.cone_radius + hf.cell)
         self.cone = (dy, dx, tool.cone_z(np.maximum(d - hf.cell, 0.0)))
         self.bodies = [(hf.maxfilter_box(x0, x1, y0, y1), clr) for x0, x1, y0, y1, clr in tool.boxes()]
+        if not travel:
+            return
         cr = tool.cone_radius + 1.0
         tz = hf.maxfilter(cr, cr) + tool.margin_travel
         for x0, x1, y0, y1, clr in tool.boxes():
@@ -691,33 +694,25 @@ class _Checker:
         return float(self.hf.at(pts, self.travel_z).max())
 
 
-def auto_batches(tips, layer_tops, window, margin):
-    """Greedy batch heights (from layer_tops) so that every bead top t in `tips` lies in some window
-    [Z - window, Z - margin]. The topmost layer top means "after the whole print" and is returned as None."""
-    tops = np.unique(np.asarray(layer_tops, float))
-    t = np.sort(np.asarray(tips, float))
-    out, i = [], 0
-    while i < len(t):
-        lo = t[i]
-        cand = tops[(tops >= lo + margin - 1e-9) & (tops <= lo + window + 1e-9)]
-        if len(cand):
-            z = cand[-1]
-        else:
-            above = tops[tops >= lo + margin - 1e-9]
-            if not len(above):
-                out.append(None)
-                break
-            z = above[0]
-        if z >= tops[-1] - 1e-9:
-            out.append(None)
-            break
-        out.append(float(z))
-        i = int(np.searchsorted(t, z - margin + 1e-9, side="right"))
-    return out
+def schedule_batches(lo, hi, top):
+    """Fewest pass heights so that every point gets one inside its window [lo, hi] (the layer tops at
+    which it is printable: its bead top is finished and the toolhead clears what is printed by then).
+    Classic interval stabbing: take the smallest open hi, cover every window containing it, repeat.
+    NaN windows (never printable) are skipped. A height >= top (the last layer) is returned as None."""
+    lo, hi = np.asarray(lo, float), np.asarray(hi, float)
+    done = np.isnan(hi)
+    out = []
+    for i in np.argsort(np.where(done, np.inf, hi)):
+        if done[i]:
+            continue
+        z = hi[i]
+        out.append(z)
+        done |= (lo <= z + 1e-9) & (hi >= z - 1e-9)
+    return [None if z >= top - 1e-9 else float(z) for z in sorted(set(out))]
 
 
 def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_offset=0.0, min_piece=1.0,
-               material_min=0.05, max_air=0.15, max_air_edge=None, batch_margin=0.1, cell=0.1,
+               material_min=0.05, max_air=0.6, max_drop=0.35, batch_margin=0.1, cell=0.1,
                bed=(256.0, 256.0), surface_z=None, final_min=0.0, layer_tops=None):
     """Resample, lift onto the surface, check collisions, assign every piece to a pass. Returns an
     OverlayReport; ``rep.paths`` = (xyz [x, y, tip z, bead h], width, closed, batch index).
@@ -728,10 +723,14 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
     where its bead top (from the *finished* surface) is <= Z_k - ``batch_margin`` (nothing is printed
     above it later) and the toolhead model clears the material printed so far. Pieces of the last
     pass (None) shorter than ``final_min`` mm in total are dropped again (not worth a tool change).
-    ``batches="auto"`` picks the heights from ``layer_tops`` (``auto_batches``).
-    Points with more than ``max_air`` mm between the bead bottom and the surface under the nozzle centre,
-    or more than ``max_air_edge`` (default: `height`) under any part of the bead (lowest surface within
-    width / 2), hang over an edge and count as off the part: the line is clipped there.
+    ``batches="auto"`` picks the heights from ``layer_tops``: every on-part point's window of layer tops
+    at which it is printable (finished below it, toolhead clears the print so far) is found by checking
+    each layer top, then ``schedule_batches`` picks the fewest heights hitting every window.
+    Points hang over an edge and count as off the part (the line is clipped there) where the surface
+    falls off by more than ``max_drop`` mm within the bead (surface under the centre minus the lowest
+    surface within width / 2; default one 0.2 layer step + 0.15), or where there is more than ``max_air``
+    mm between the bead bottom and the surface under the nozzle centre. On a smooth slope neither grows
+    much (the tip rides on the high side, the extra extrusion fills the wedge), past an edge both do.
     Within a pass the pieces are put in drawing order and a piece that crosses or touches an earlier one
     rides over its bead (``_stack_crossings``)."""
     def field(zk, beads):
@@ -744,7 +743,6 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
         return h
 
     rep = OverlayReport(height=height)
-    max_air_edge = height if max_air_edge is None else max_air_edge
     hf_final = field(None, [])
     chk_final = _Checker(hf_final, tool, ds)
     polys = []
@@ -764,14 +762,30 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
         # the bead bottom is a little above the surface under the centre; over an edge it is far above)
         bottom = p["tip"] - z_offset - height
         p["on"] = ((under > material_min) & (bottom - under <= max_air)
-                   & (bottom - hf_final.min_disk(pts, 0.5 * p["w"]) <= max_air_edge))
+                   & (under - hf_final.min_disk(pts, 0.5 * p["w"]) <= max_drop))
         p["batch"] = np.full(len(p["seg"]), -1)
         p["hit"] = np.zeros(len(p["seg"]), bool)
+        p["hit_cone"] = np.zeros(len(p["seg"]), bool)
+        p["hit_body"] = np.zeros(len(p["seg"]), bool)
         polys.append(p)
     if isinstance(batches, str) and batches == "auto":
-        tips = np.concatenate([p["tip"][p["on"]] for p in polys] or [np.zeros(0)])
-        window = min(b[4] for b in tool.boxes()) - tool.margin_body
-        batches = auto_batches(tips, layer_tops, window, batch_margin) or [None]
+        xy = np.vstack([p["pts"][p["on"]] for p in polys] or [np.zeros((0, 2))])
+        tipf = np.concatenate([p["tip"][p["on"]] for p in polys] or [np.zeros(0)])
+        tops = sorted(set(layer_tops))
+        lo, hi, dead = np.full(len(xy), np.nan), np.full(len(xy), np.nan), np.zeros(len(xy), bool)
+        for z in tops:
+            last = z >= tops[-1] - 1e-9
+            elig = np.ones(len(xy), bool) if last else tipf <= z - batch_margin
+            if not (elig & ~dead).any():
+                continue
+            chk = _Checker(field(None if last else z, []), tool, ds, travel=False)
+            tip = np.maximum(tipf, chk.contact(xy) + height + z_offset)
+            cone, body = chk.clearance(xy, tip)
+            ok = elig & ~dead & (cone >= tool.margin_cone) & (body >= tool.margin_body)
+            lo[ok & np.isnan(lo)] = z
+            hi[ok] = z
+            dead |= ~ok & ~np.isnan(lo)          # clearance only shrinks as the print grows
+        batches = schedule_batches(lo, hi, tops[-1]) or [None]
     rep.checkers, rep.batch_z, beads, start = [], [], [], (0.0, 0.0)
     for k, zk in enumerate(batches):
         hf = field(zk, beads)
@@ -791,6 +805,9 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
             clear_m = (cone_m >= tool.margin_cone) & (body_m >= tool.margin_body)
             cand = free & elig[:-1] & elig[1:] & p["on"][:-1] & p["on"][1:]
             p["hit"] |= cand & ~(clear[:-1] & clear[1:] & clear_m)
+            cok, bok = cone >= tool.margin_cone, body >= tool.margin_body
+            p["hit_cone"] |= cand & ~(cok[:-1] & cok[1:] & (cone_m >= tool.margin_cone))
+            p["hit_body"] |= cand & ~(bok[:-1] & bok[1:] & (body_m >= tool.margin_body))
             seg_ok = cand & clear[:-1] & clear[1:] & clear_m
             edges = np.flatnonzero(np.diff(np.r_[0, seg_ok.astype(np.int8), 0]))
             for a, b in zip(edges[::2], edges[1::2]):            # segments a..b-1, points a..b
@@ -841,7 +858,22 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
             else:
                 why = "short"
             rep.dropped.append((p["pts"][a:b + 1], why))
+            if why == "collision":
+                why_c = "+".join(n for n in ("cone", "body") if p[f"hit_{n}"][a:b].any())
+            else:
+                why_c = why
+            rep.drop_info.append({"why": why_c, "mm": float(p["seg"][a:b].sum()), "xy0": p["pts"][a],
+                                  "xy1": p["pts"][b], "slope_deg": None})
             setattr(rep, f"dropped_{why}", getattr(rep, f"dropped_{why}") + p["seg"][a:b].sum())
+    if rep.drop_info:
+        # steepest printed slope within the cone radius of each dropped piece (surface smoothed over the
+        # 0.2 mm layer steps)
+        zs = ndimage.gaussian_filter(hf_final.z.astype(float), 3.0)
+        gy, gx = np.gradient(zs, hf_final.cell)
+        sl = ndimage.maximum_filter(np.degrees(np.arctan(np.hypot(gx, gy))),
+                                    size=2 * int(tool.cone_radius / hf_final.cell) + 1)
+        for d, (pts, _) in zip(rep.drop_info, rep.dropped):
+            d["slope_deg"] = float(hf_final.at(pts, sl).max())
     rep.hf_final = hf_final
     return rep
 
@@ -1270,7 +1302,7 @@ def _patch_slice_info(xml, plate, slot, cfg, add_m, add_g, t_add, layers, tray_i
 
 def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=4, width=0.45, height=0.25,
                 tool=None, speed=20.0, travel_speed=200.0, fan=0.3, nozzle_temp=None, accel=1000, ds=0.25,
-                z_offset=0.0, min_piece=1.0, colour=None, tray_id=None, cell=0.1, max_air=0.15, max_air_edge=None,
+                z_offset=0.0, min_piece=1.0, colour=None, tray_id=None, cell=0.1, max_air=0.6, max_drop=None,
                 batches=None, batch_margin=0.1, final_min=5.0, retract=0.8, wipe=2.5, wipe_speed=30.0, z_hop=0.4,
                 ramp=1.0, ramp_factor=0.5):
     """Add non-planar overlay passes in AMS slot `slot` (1-based) to plate `plate` of a sliced *.gcode.3mf
@@ -1309,8 +1341,10 @@ def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=4
             if z not in zs:
                 zs.append(z)
         zs = sorted(zs, key=lambda v: math.inf if v is None else v)
+    if max_drop is None:
+        max_drop = float(cfg.get("layer_height", "0.2")) + 0.15
     rep = plan_paths(polylines, seg, tool, width, height, zs, ds, z_offset, min_piece, max_air=max_air,
-                     max_air_edge=max_air_edge, batch_margin=batch_margin, cell=cell, bed=bed, surface_z=surface_z,
+                     max_drop=max_drop, batch_margin=batch_margin, cell=cell, bed=bed, surface_z=surface_z,
                      final_min=final_min, layer_tops=tops)
     rep.slot = slot
     if not rep.paths:

@@ -225,6 +225,9 @@ def main():
         for p in rep.passes:
             print(f"  pass after z={p['z']:.2f} (layer {p['layer']}{', final' if p['final'] else ''}): "
                   f"{p['paths']} paths, {p['mm']:.1f} mm, {p['changes']} tool changes")
+        for d in rep.drop_info:
+            print(f"  dropped {d['mm']:.1f} mm ({d['why']}) from {np.round(d['xy0'], 1)} to {np.round(d['xy1'], 1)}, "
+                  f"steepest slope within the cone radius {d['slope_deg']:.0f} deg")
         png = os.path.join(REN, f"{NAME}{tag}_validation.png")
         info = validate(dst, 1, png=png, tool=tool, report=rep)
         print("  validate:", ", ".join(f"{k}={v:.2f}" if isinstance(v, float) else f"{k}={v}"
