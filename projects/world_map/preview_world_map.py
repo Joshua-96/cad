@@ -39,7 +39,7 @@ def main(argv=None):
         names = [c for _, _, c in info["colour_ranges"]]
         group = np.zeros(len(f), int)
         for i, (z0, _, _) in enumerate(info["colour_ranges"]):
-            group[zf >= z0] = i
+            group[zf > z0 + 1e-3] = i
         group[flags == 2] = len(names)
         for g in np.unique(group):
             colour = names[g] if g < len(names) else "lake"

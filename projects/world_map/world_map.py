@@ -1092,6 +1092,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--black-mode", default=BLACK_MODE, choices=BLACK_MODES)
     ap.add_argument("--plates", default="", help="only mesh these plate ids (comma list, test run)")
+    ap.add_argument("--render-only", action="store_true", help="partition, lines and names, then only the "
+                    "overview and top-view renders (no meshes, no exports)")
     args = ap.parse_args(argv)
     mode = args.black_mode
     only = {int(s) for s in args.plates.split(",") if s}
@@ -1133,6 +1135,11 @@ def main(argv=None):
         lines.setdefault(int(plate[r, c]), []).extend((s_, STROKE, 6) for s_ in strokes)
     log(f"lines: {sum(len(v) for v in lines.values())} centrelines, max deviation {dev:.2f} mm; "
         f"names {len(placed)}, skipped {len(skipped)}: {', '.join(skipped)}")
+    if args.render_only:
+        render_top(plate, zcell, lake, lines, {k: {"colour_ranges": colour_set(white[k], band_z)[1]} for k in ids},
+                   band_z, mode)
+        log("top-view renders written")
+        return
 
     # black: grooves go into the heights, inlays become modifiers
     zmax_black = BLACK_MAX_Z if BLACK_MAX_Z is not None else band_z[0]
@@ -1180,6 +1187,8 @@ def main(argv=None):
            white, country, names, feats, band_z, mode, zc, objs, log)
     if mode == BLACK_MODE:                       # the partition is the same in test runs
         render_overview(plate, land, ocean, seams, tile, country, info, anchors, ids)
+    if not only:
+        render_top(plate, zcell, lake, lines, info, band_z, mode)
     log("done")
 
 
@@ -1473,6 +1482,52 @@ def render_overview(plate, land, ocean, seams, tile, country, info, anchors, ids
     fig.tight_layout()
     fig.savefig(os.path.join(RENDERS, "plates_overview.png"))
     plt.close(fig)
+
+
+TOP_COLOURS = {"green": "#5E8C4A", "brown": "#B08A5A", "white": "#F4F4F2", "blue": "#1E4A73", "black": "#161616",
+               "lake": "#3A7CC0"}
+TOP_CROPS = {"europa": (-12.0, 42.0, 34.0, 62.0), "suedostasien": (92.0, 132.0, -12.0, 24.0),
+             "anden": (-84.0, -56.0, -40.0, 0.0)}
+
+
+def render_top(plate, zcell, lake, lines, info, band_z, mode, px_full=8, px_crop=24):
+    """Top view as printed: per plate its AMS colours by height (blue set / white set), lakes, a light
+    hillshade, all black lines and lettering at their real widths (inlay/groove/overlay all look the same
+    from above). Full map + TOP_CROPS close-ups -> renders/world_map_plates_top*.png."""
+    def hexrgb(h):
+        return np.array([int(h[i:i + 2], 16) for i in (1, 3, 5)], float)
+    rgb = np.ones(plate.shape + (3,)) * 255
+    for k, i in info.items():
+        m = plate == k
+        for z0, _, name in i["colour_ranges"]:
+            rgb[m & ((zcell > z0 + 1e-4) | (z0 == 0))] = hexrgb(TOP_COLOURS[name])
+    rgb[lake & (plate > 0)] = hexrgb(TOP_COLOURS["lake"])
+    gy, gx = np.gradient(zcell.astype(float), CELL)
+    shade = np.clip(1 + 0.35 * (-gx + gy) / np.sqrt(1 + gx ** 2 + gy ** 2), 0.6, 1.25)
+    rgb = np.clip(rgb * np.where(plate > 0, shade, 1)[..., None], 0, 255).astype(np.uint8)
+    base = Image.fromarray(rgb)
+    items = [it for v in lines.values() for it in v]
+    black = tuple(int(c) for c in hexrgb(TOP_COLOURS["black"]))
+    tag = "" if mode == BLACK_MODE else f"_{mode}"
+
+    def draw(box, s):                             # box: (c0, r0, c1, r1) in cells; s: px per mm
+        c0, r0, c1, r1 = box
+        f = s * CELL
+        img = base.crop(box).resize((int((c1 - c0) * f), int((r1 - r0) * f)), Image.BILINEAR)
+        d = ImageDraw.Draw(img)
+        for xy, w, _ in items:
+            c, r = to_px(xy[:, 0], xy[:, 1])
+            if c.max() < c0 or c.min() > c1 or r.max() < r0 or r.min() > r1:
+                continue
+            pts = list(zip(((c - c0) * f).tolist(), ((r - r0) * f).tolist()))
+            d.line(pts, fill=black, width=max(1, int(round(w * s))), joint="curve")
+        return img
+    draw((0, 0, NC, NR), px_full).save(os.path.join(RENDERS, f"world_map_plates_top{tag}.png"), optimize=True)
+    for name, (lo0, lo1, la0, la1) in TOP_CROPS.items():
+        lo, la = np.meshgrid(np.linspace(lo0, lo1, 60), np.linspace(la0, la1, 60))
+        c, r = to_px(*grid_proj(lo.ravel(), la.ravel()))
+        box = (max(int(c.min()), 0), max(int(r.min()), 0), min(int(c.max()) + 1, NC), min(int(r.max()) + 1, NR))
+        draw(box, px_crop).save(os.path.join(RENDERS, f"world_map_plates_top_{name}{tag}.png"), optimize=True)
 
 
 if __name__ == "__main__":
