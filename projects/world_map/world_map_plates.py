@@ -46,7 +46,8 @@ ROUTE_MIN = 5.0             # mm of seam over land before a seam is re-routed (b
 ROUTE_CORRIDOR = (70.0, 50.0, 35.0, 22.0, 12.0)   # mm: the re-routed seam stays this close to the graticule
 #                                                   seam (tries, widest first: detours of several cm to a border)
 ROUTE_COST = {"border": 0.08, "coast": 0.6, "land": 1.0, "brown": 1.5, "band": 2.0, "steep": 1.0,
-              "water": 6.0, "ocean": 3.0, "seam_ocean": 0.3}    # per mm, see _route_cost
+              "water": 6.0, "ocean": 3.0, "seam_ocean": 0.3, "high": 30.0}    # per mm, see _route_cost
+ROUTE_HIGH = 3500.0         # m: seams keep off the white mountains (and their foot) even along borders
 ROUTE_LOW, ROUTE_STEEP = 300.0, 300.0   # m: lowland top (green band), elevation range in 3x3 cells = steep
 ROUTE_DEV = 0.004           # per mm of seam and mm away from the graticule seam
 SPECK = 20.0               # mm^2: enclosed ocean specks (gaps between country polygons) become land
@@ -386,6 +387,7 @@ def _route_cost(g, plate, country, elev, water):
     cost = np.where(border, rc["border"], cost)
     coast = land & ndimage.binary_dilation(~land)
     cost = np.where(coast & ~border, np.minimum(cost, rc["coast"]), cost)
+    cost = cost + rc["high"] * ndimage.maximum_filter(elev > ROUTE_HIGH, 5)
     if water is not None:
         cost = cost + rc["water"] * water
     seam0 = np.zeros(land.shape, bool)
@@ -504,25 +506,36 @@ def reroute_seams(g, plate, country, inside, elev, water, no_ocean, hulls, high_
             before = {k: neck_width(ps == k, g.CELL)[0] for k in (a, b)}
             why = []
             for D in ROUTE_CORRIDOR:
-                corr = ab & (dist <= D)
-                path = _path(cost[sl] + ROUTE_DEV * dist, corr, s, t)
-                new = None if path is None else _split(ps, corr, path, a, b, cs)
-                bad = "no path / split" if new is None else \
-                    _route_ok(g, new, ps, a, b, ls, elev[sl] > high_elev, no_ocean, before, sl)
-                if bad:
-                    why.append(f"{D:.0f}: {bad}")
+                best = None
+                for side, corr in (("", ab & (dist <= D)), (f" in P{a}", (comp | (ps == a)) & (dist <= D)),
+                                   (f" in P{b}", (comp | (ps == b)) & (dist <= D))):
+                    path = _path(cost[sl] + ROUTE_DEV * dist, corr, s, t)
+                    new = None if path is None else _split(ps, corr, path, a, b, cs)
+                    bad = "no path / split" if new is None else \
+                        _route_ok(g, new, ps, a, b, ls, elev[sl] > high_elev, no_ocean, before, sl)
+                    if bad:
+                        why.append(f"{D:.0f}{side}: {bad}")
+                        continue
+                    on_b = float((cost[sl][path] <= ROUTE_COST["border"] + 1e-6).mean())
+                    if best is None or on_b > best[0] + 0.02:
+                        best = (on_b, new, f"{D:.0f}{side}: ok, {on_b * 100:.0f} % on borders")
+                if best is None:
                     continue
-                ps = new
+                ps = best[1]
                 plate[sl] = ps
                 for k in (a, b):
                     hulls[k] = _hull(_corners(g, ps == k, sl[0].start, sl[1].start))
                 done += 1
-                on_b = cost[sl][path] <= ROUTE_COST["border"] + 1e-6
-                why.append(f"{D:.0f}: ok, {on_b.mean() * 100:.0f} % on borders")
+                why.append(best[2])
                 break
             if log is not None:
                 log(f"  seam P{a}/P{b} ({(comp & ls).sum() * g.CELL / 2:.0f} mm land): {'; '.join(why)}")
     return done, tried
+
+
+def _main_share(m):
+    lab, n = ndimage.label(m)
+    return 1.0 if n <= 1 else float(ndimage.sum(m, lab, np.arange(1, n + 1)).max() / m.sum())
 
 
 def _route_ok(g, new, old, a, b, land_s, high_s, no_ocean, before, sl):
@@ -531,8 +544,7 @@ def _route_ok(g, new, old, a, b, land_s, high_s, no_ocean, before, sl):
         m = new == k
         if not m.any():
             return f"P{k} empty"
-        lab, n = ndimage.label(m)
-        if n > 1 and ndimage.sum(m, lab, np.arange(1, n + 1)).max() < 0.995 * m.sum():
+        if _main_share(m) < min(0.995, _main_share(old == k)):
             return f"P{k} in pieces"
         fits, _, wh, _ = plate_fit(g, m, sl[0].start, sl[1].start)
         if not fits:
