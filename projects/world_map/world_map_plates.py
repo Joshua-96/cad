@@ -39,8 +39,8 @@ CORNER_AREA = (0.4, 40.0)   # ... only cut-offs between these multiples of R^2 (
 WHITE_COST = 1.0            # per mm^2 of high mountain printed brown
 WHITE_MIN = 20.0            # mm^2: a tile without ocean but with less white is just a blue-less plate
 LAND_ONLY = [(-85.0, -60.0, -35.0, -5.0)]   # Andes: land of this tile = white plate, ocean to the neighbours
-COAST_OFFSET = 1.0          # mm: coast seam of a land-only plate runs this far inland
-COAST_SMOOTH = 3.0          # land-only plates: the coast seam is smoothed over +-this (mm), always inland
+COAST_OFFSET = 0.0          # mm: coast seam of a land-only plate runs this far inland (0: on the coastline)
+COAST_SMOOTH = 0.0          # land-only plates: smooth the coast seam over +-this (mm), always inland (0: off)
 SPECK = 20.0                # mm^2: enclosed ocean specks (gaps between country polygons) become land
 CLAIM_MAX = 2500.0          # mm^2: a country piece up to this size may move to its country's main plate
 CLAIM_GAIN = 1.3            # ... if the border seam is at most this much longer than the graticule seam
@@ -338,6 +338,8 @@ def _smooth_west(g, keep):
     """Land-only plate: its west edge (the coast + COAST_OFFSET) as a smooth line that never leaves the land:
     per row the west edge column, running max over +-COAST_SMOOTH, then two box means of half that width
     (every averaged value still covers the row itself, so the line stays inland of the coast)."""
+    if COAST_SMOOTH <= 0:
+        return keep
     sl = ndimage.find_objects(keep.astype(np.int8))[0]
     ks = keep[sl]
     rows = np.flatnonzero(ks.any(1))

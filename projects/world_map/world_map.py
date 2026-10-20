@@ -69,6 +69,8 @@ PEAK_SLOPE = 2.0        # mm of height per mm: flank of the summit cone (~63 deg
 PEAK_MIN = 100.0        # m: a cell maximum this far above the bilinear value counts as a summit
 BORDER_W = 1.0          # black border line width
 BORDER_CELLS = max(1, round(BORDER_W / 2 / CELL))   # cells on each side of a border
+MICRO_STATE = 8.0       # mm^2: smaller countries (San Marino, Vatican, Luxembourg, Brunei...) get no border ring
+GRAT_ISLAND = 0.0       # mm^2: graticule lines may cross islands up to this size (0: never over land)
 GAP_CELLS = max(1, round(0.5 / CELL))               # 0.5 mm: lake outline, river width, label clearance
 FLAT_ERR = 0.002        # mesh simplification: max deviation on flat faces (bottoms, ocean)
 TERRAIN_ERR = 0.02      # ... on the relief (well below one 0.08 mm layer)
@@ -830,25 +832,33 @@ def plate_lines(plate, country, lakes, lon, lat):
     """Black centrelines per plate: seams, map outline, country borders (BORDER_W), lake shores (0.5 mm),
     GRATICULE lines on the ocean. Returns {plate: [(xy, width, kind)]}, max deviation (mm)."""
     land = country > 0
+    ids, cnt = np.unique(country[land], return_counts=True)
+    micro = np.isin(country, ids[cnt * CELL ** 2 < MICRO_STATE])
+    if micro.any():                                   # micro states take the nearest bigger neighbour's id
+        _, (ir, ic) = ndimage.distance_transform_edt(micro | ~land, return_indices=True)
+        country = np.where(micro, country[ir, ic], country)
     nlon = int(360 / GRATICULE)
     gi = np.clip(((lon + 180) // GRATICULE).astype(int), 0, nlon - 1)
     gj = np.clip(((lat - LAT_MIN) // GRATICULE).astype(int), 0, int((90 - LAT_MIN) / GRATICULE) - 1)
     grat = np.where(plate > 0, gj * nlon + gi + 1, 0)
+    lab, n = ndimage.label(land)
+    small = np.r_[False, ndimage.sum(land, lab, np.arange(1, n + 1)) * CELL ** 2 < GRAT_ISLAND][lab]
     wet = np.where(plate > 0, np.where(land, 1, 2), 0)
+    grat_wet = np.where(plate > 0, np.where(land & ~small, 1, 2), 0)
 
-    def cond(pa, ca, la, ga, wa, pb, cb, lb, gb, wb):
+    def cond(pa, ca, la, ga, wa, ta, pb, cb, lb, gb, wb, tb):
         return ((pa > 0) | (pb > 0)) & ((pa != pb) | ((wa == 1) & (wb == 1) & ((ca != cb) | (la != lb)))
-                                        | ((wa == 2) & (wb == 2) & (ga != gb)))
+                                        | ((ta == 2) & (tb == 2) & (ga != gb)))
     pp, cp, lp, wp = (np.pad(r, 1).ravel() for r in (plate, country, lakes, wet))
 
     def kind(a, b):
-        return np.select([(pp[a] == 0) | (pp[b] == 0), pp[a] != pp[b],
-                          (wp[a] == 1) & (wp[b] == 1) & (cp[a] != cp[b]),
-                          (wp[a] == 1) & (wp[b] == 1)], [4, 1, 2, 3], 5)
+        both = (wp[a] == 1) & (wp[b] == 1)
+        return np.select([(pp[a] == 0) | (pp[b] == 0), pp[a] != pp[b], both & (cp[a] != cp[b]),
+                          both & (lp[a] != lp[b])], [4, 1, 2, 3], 5)
 
     def width(a, b):
         return np.where(kind(a, b) == 3, GAP_CELLS * CELL, BORDER_W)
-    return vector_lines(cond, (plate, country, lakes, grat, wet), plate, width, kind)
+    return vector_lines(cond, (plate, country, lakes, grat, wet, grat_wet), plate, width, kind)
 
 
 # --- main ------------------------------------------------------------------------
@@ -1534,7 +1544,11 @@ def render_top(plate, zcell, lake, lines, info, band_z, mode, px_full=8, px_crop
             if c.max() < c0 or c.min() > c1 or r.max() < r0 or r.min() > r1:
                 continue
             pts = list(zip(((c - c0) * f).tolist(), ((r - r0) * f).tolist()))
-            d.line(pts, fill=black, width=max(1, int(round(w * s))), joint="curve")
+            wp = max(1, int(round(w * s)))
+            d.line(pts, fill=black, width=wp)         # PIL's joint="curve" leaves ragged notches on the
+            h = (wp - 1) / 2                          # dense smoothed points: round caps at every point instead
+            for x, y in pts:
+                d.ellipse((x - h, y - h, x + h, y + h), fill=black)
         return img
     draw((0, 0, NC, NR), px_full).save(os.path.join(RENDERS, f"world_map_plates_top{tag}.png"), optimize=True)
     for name, (lo0, lo1, la0, la1) in TOP_CROPS.items():
