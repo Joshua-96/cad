@@ -93,6 +93,35 @@ with settings already applied, or needs more than one colour.
 - Prime tower: put it on a free spot with `wipe_tower_x/y`, which are lists with one entry per plate. Compute
   the spot from the real footprints (P2S bed 256 mm, keep clear of the front-left exclusion zone).
 
+## Non-planar black overlay (`gcode_overlay.py`)
+
+Instead of a black inlay that needs a tool change in almost every top layer, print the base colours, then
+switch **once** to black and draw lines and lettering as a final pass that follows the printed relief.
+- **Use:** slice normally (without the black modifiers), then
+  `rep = add_overlay(sliced, out, plate, polylines, slot=4, width=0.45, height=0.25, colour="#161616", tray_id="GFA01")`
+  and `validate(out, plate, png=..., report=rep)`. `rep.summary()` reports kept and dropped mm and clearances.
+  Test case and example: `projects\overlay_test\overlay_test.py`.
+- **Polylines** are `[(xy (N, 2), width or None), …]` in **bed coordinates as sliced**. Map part-local
+  coordinates with `placement_from_bbox(local_bbox, object_bboxes(sliced, plate)[name], rot_deg)` and
+  `to_bed`. The bed bbox comes from `Metadata/plate_N.json`. `item_transforms(project_3mf)` is a cross-check.
+  `write_project` shifts each mesh by its own xy minimum, so local bbox = the mesh bbox before that shift.
+- **Surface:** read from the plate's own G-code (all extrusions rasterised at 0.1 mm with their Z). It is the
+  exact stepped surface, including neighbouring objects. Nozzle tip = max surface under the tip disk +
+  `height`. On slopes the extrusion grows up to 2× to fill the wedge.
+- **Tool change:** the plate's own `change_filament_gcode` (M620/M620.10 flush/T/M621), rendered from the
+  CONFIG_BLOCK with the same variables as Bambu's GCode.cpp. It reproduces real slicer blocks byte for byte
+  (checked against 02.04 and 02.08 files). `M73 E`, header, `slice_info`, `plate_N.json`,
+  `filament_sequence.json` and the md5 are updated. The end G-code's first lift is raised above the overlay.
+- **Collision model** (`Toolhead`): it is conservative and not measured.
+  - Nozzle cone: 0.5 mm tip radius, 50° half-angle, out to 4 mm radius (Bambu's `MAX_OUTER_NOZZLE_RADIUS`).
+  - Body: a flat bottom 4.2 mm above the tip (`nozzle_height` of the P2S profile) over ±35 mm.
+  - So the default prints only where the relief within ±35 mm stays under about 3.7 mm. Everything else is
+    dropped and reported.
+  - **Measure the real toolhead** (duct and cover heights at distance from the nozzle) and pass
+    `Toolhead(body=((hx, hy, clearance), …))` with several zones. That is the main lever for more coverage.
+- Untested on the printer: bead adhesion on the cold top (`nozzle_temp`, `z_offset=-0.05`, `fan`),
+  firmware behaviour, and object skipping (the overlay is not inside M624/M625).
+
 ## Previewing multicolour parts (cadview)
 
 - The slicer does the colouring, so the preview has to reproduce it: split the faces into one mesh per slot
