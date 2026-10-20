@@ -1146,8 +1146,9 @@ def _wipe_path(xyz, closed, length, r):
     s1 = np.r_[s[s < length], min(length, s[-1])]
     s1 = np.unique(np.r_[s1, np.arange(0.0, s1[-1], 0.5)])
     wp = np.column_stack([np.interp(s1, s, seq[:, c]) for c in range(3)])
-    d = np.hypot(wp[:, None, 0] - xyz[None, :, 0], wp[:, None, 1] - xyz[None, :, 1])
-    wp[:, 2] = np.maximum(wp[:, 2], np.where(d <= r, xyz[None, :, 2], -np.inf).max(axis=1))
+    q = _resample(xyz, 0.05)
+    d = np.hypot(wp[:, None, 0] - q[None, :, 0], wp[:, None, 1] - q[None, :, 1])
+    wp[:, 2] = np.maximum(wp[:, 2], np.where(d <= r + 0.25, q[None, :, 2], -np.inf).max(axis=1))   # + half step
     return wp
 
 
@@ -1522,7 +1523,7 @@ def validate(gcode_3mf, plate=1, png=None, tool=None, report=None, height=None, 
                     q = _resample(p, 0.1)
                     bead_pts.append(np.column_stack([q, np.full(len(q), i), np.full(len(q), b)]))
                     cur = None
-                travel_line[i] = "X" in w or "Y" in w
+                travel_line[i] = ("X" in w or "Y" in w) and "E" not in w      # wipes are checked below
             x, y, zc = nx_, ny_, nz
         if cur is not None:
             raise ValueError(f"overlay pass {k + 1} ends while extruding")
@@ -1557,6 +1558,27 @@ def validate(gcode_3mf, plate=1, png=None, tool=None, report=None, height=None, 
     later_min = float(cl.min()) if len(cl) else float("inf")
     later_hits = int((cl < -1e-6).sum())
     own_hits = int((cl[same] < -1e-6).sum())
+    # what the hits are: line kind and layer
+    kinds = {}
+    if later_hits:
+        layer_at = np.zeros(len(lines), int)
+        ov = np.zeros(len(lines), bool)
+        for a, b in zip(starts, ends):
+            ov[a:b + 1] = True
+        n = 0
+        for i, ln in enumerate(lines):
+            if ln.startswith("; CHANGE_LAYER"):
+                n += 1
+            layer_at[i] = n
+        for j in np.unique(li[ps][cl < -1e-6]):
+            w = _words(lines[j])
+            kind = ("overlay " if ov[j] else "print ") + (
+                "extrusion" if w.get("E", 0) > 0 else "wipe" if "E" in w else "travel")
+            d = kinds.setdefault(kind, {"lines": 0, "layers": set(), "min": 0.0})
+            d["lines"] += 1
+            d["layers"].add(int(layer_at[j]))
+            d["min"] = min(d["min"], float(cl[(li[ps] == j)].min()))
+        kinds = {k: f"{v['lines']} lines, layers {sorted(v['layers'])}, min {v['min']:.2f}" for k, v in kinds.items()}
     pts = np.vstack(pts_all)
     gap, cone, body = np.concatenate(gaps), np.concatenate(cones), np.concatenate(bodies)
     length = float(sum(_seg_len(p).sum() for p in paths))
@@ -1572,7 +1594,7 @@ def validate(gcode_3mf, plate=1, png=None, tool=None, report=None, height=None, 
         "min_clear_travel": min(tclear) if tclear else float("nan"),
         "gap_min": float(gap.min()), "gap_max": float(gap.max()),
         "later_moves_min_clear": later_min, "later_moves_hits": later_hits,
-        "same_pass_hits": own_hits,
+        "same_pass_hits": own_hits, "hit_kinds": kinds,
         "slice_info_has_slot": bool(re.search(rf'<filament id="{tcs[-1] + 1 if tcs else 0}" ', si)),
     }
     if png:

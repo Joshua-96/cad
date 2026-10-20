@@ -2,15 +2,14 @@
 
 60 x 60 mm tile, base 3 mm: gentle hill (+6 mm), steep ridge (+10 mm, ~70 deg flanks) with a narrow
 valley (3 mm floor) between it and a terrace (+5 mm), flat area with lettering. Two colours by height
-(slot 1 green below z 6, slot 2 brown above), sliced with the Bambu Studio CLI, then the black overlay
-(slot 4) is added as one final non-planar pass:
+(filament 3 green below z 6, filament 2 brown above; filament = AMS slot, see AMS), sliced with the
+Bambu Studio CLI, then the black overlay (filament 1) is added in passes during the print:
 
     exports/overlay_test.3mf                  project (geometry, opens in Prepare)
     exports/sliced/overlay_test.gcode.3mf     sliced, without overlay
-    exports/overlay_test.gcode.3mf            + overlay with the default (conservative) toolhead model
-    exports/overlay_test_cone_only.gcode.3mf  + overlay assuming the toolhead body were 20 mm up
-                                              (demonstrates the nozzle cone check; NOT a real model)
-    renders/overlay_test_validation.png, renders/overlay_test_cone_only_validation.png
+    exports/overlay_test.gcode.3mf            + overlay, batches="auto" (passes during the print)
+    exports/overlay_test_end_only.gcode.3mf   + overlay, one pass after the print (comparison)
+    renders/overlay_test_validation.png, renders/overlay_test_end_only_validation.png
 
 python overlay_test.py [--no-slice]      (--no-slice: reuse exports/sliced/overlay_test.gcode.3mf)
 """
@@ -47,8 +46,9 @@ LAYER = 0.2
 PLACE = (98.0, 98.0)   # tile corner on the bed
 # The user's real AMS (filament number = AMS slot). Bambu Studio maps filaments to trays by colour (and
 # type); printing from the printer screen / SD card maps by order, so the numbers match the slots too.
-AMS = {1: ("black", "#000000"), 2: ("green", "#5E8C4A"), 3: ("brown", "#B08A5A"), 4: ("blue", "#1F4FA8")}
-OVERLAY, LOW, HIGH = 1, 2, 3                       # black lines, relief below / above SPLIT_Z
+# A1 black, A2 brown, A3 green, A4 navy (all PLA), so colour and index mapping agree.
+AMS = {1: ("black", "#000000"), 2: ("brown", "#A87A55"), 3: ("green", "#5E7A45"), 4: ("navy", "#0B2545")}
+OVERLAY, LOW, HIGH = 1, 3, 2                       # black lines, relief below (green) / above (brown) SPLIT_Z
 COLOURS = [AMS[i][1] for i in sorted(AMS)]
 FILAMENT = os.path.join(bambu_slice.PROFILES, "Bambu PLA Matte @BBL P2S.json")
 FILAMENT_ID = "GFA01"
