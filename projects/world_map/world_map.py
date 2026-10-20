@@ -21,7 +21,8 @@ Elevation per cell (PEAK_MODE): "mean" bilinear, "max" keeps summits (max of the
 widened to printable cones). Flat faces and gentle relief are decimated (VTK).
 
 Outputs in exports/: plates.npz (meshes, modifiers, centrelines, rasters), plates.json, plates_mounts.csv
-/ .dxf (insert positions), renders/plates_overview.png. The old pieces.npz / bands.json / names.npz of the
+/ .dxf (insert positions), overlay_lines/P01.json ... (black polylines per plate in plate-local mm for the
+overlay pass, see write_overlay_lines), renders/plates_overview.png. The old pieces.npz / bands.json / names.npz of the
 separate land / ocean layout are left alone (world_map_3mf.py still reads them).
 """
 import argparse
@@ -949,6 +950,16 @@ def simplify(v, f, top_flags, top_err, bot_err=FLAT_ERR):
     return v[used], f2.reshape(-1, 3).astype(np.int32), np.concatenate(flags)
 
 
+def _open_edges(v, f):
+    """Short description of the non-manifold edges of a mesh (count, first positions in mm)."""
+    e = np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]).astype(np.int64)
+    und = np.sort(e, axis=1)
+    u, cnt = np.unique(und, axis=0, return_counts=True)
+    bad = u[cnt != 2]
+    pts = [tuple(np.round(v[a], 1).tolist()) for a, _ in bad[:4]]
+    return f"{len(bad)} edges not shared by 2 faces, e.g. at {pts}"
+
+
 def plate_slice(plate, k, pad=1):
     sl = ndimage.find_objects((plate == k).astype(np.int8))[0]
     return tuple(slice(max(s.start - pad, 0), s.stop + pad) for s in sl)
@@ -959,10 +970,15 @@ def build_plate(plate, k, zc, level, level_z, paint, black):
     paint: material per cell (0 land, 1 ocean, 2 lake, 3 shore = ocean, own decimation patch)."""
     sl = plate_slice(plate, k)
     region = plate[sl] == k
-    v, f, (tr, tc) = region_mesh(region, zc, np.where(region, level[sl], 0), sl[0].start, sl[1].start, level_z)
+    lz = np.asarray(level_z, np.float64)
+    zb = fix_saddles(lz[np.where(region, level[sl], 0)], region,       # saddles seen from this plate alone
+                     region & (lz[level[sl]] <= WELD_CHAMFER + 1e-4))
+    lev = np.clip(np.searchsorted(np.round(lz, 4), np.round(zb, 4)), 0, len(lz) - 1)
+    v, f, (tr, tc) = region_mesh(region, zc, np.where(region, lev, 0), sl[0].start, sl[1].start, level_z)
+    assert check_watertight(f), f"plate {k} raw mesh not watertight ({_open_edges(v, f)})"
     v, f, flags = simplify(v, f, paint[sl][tr, tc].astype(np.int8), TERRAIN_ERR)
     flags[flags == 3] = 1                         # shore cells are ocean again in the output
-    assert check_watertight(f), f"plate {k} not watertight"
+    assert check_watertight(f), f"plate {k} not watertight after decimation ({_open_edges(v, f)})"
     obj = {"v": v, "f": f, "flags": flags}
     if black is not None and not black.is_empty:
         (obj["iv"], obj["if"]), (obj["dv"], obj["df"]) = prism_mesh([black], zc, INLAY_DEPTH, Z_SPLIT)
@@ -1213,8 +1229,14 @@ def main(argv=None):
 
     info = plate_info(ids, plate, tile, tiles, white, country, land, ocean, high, names, feats, zcell, zc, lines,
                       seams, links, anchors, area, band_z, zmax_black, objs)
+    checks = plate_checks(ids, info, objs, plate, zcell, level, level_z, anchors, lines, band_z)
+    for k, c in checks.items():
+        info[k]["checks"] = c
     write_outputs(tag, mode, ids, plate, tile, text, lake, rivers, lines, links, anchors, info, objs, band_z,
                   level_z, weld)
+    n_ov = write_overlay_lines(tag, ids, lines, info, objs)
+    log(f"overlay lines: {n_ov} plate files in exports/overlay_lines{tag}/")
+    print_checks(checks, info)
     report(info, ids, plate, seams, seam_len, links, anchors, anchored, area, elev, elev_mean, land, high,
            white, country, names, feats, band_z, mode, zc, objs, log)
     if mode == BLACK_MODE:                       # the partition is the same in test runs
@@ -1337,6 +1359,95 @@ def write_outputs(tag, mode, ids, plate, tile, text, lake, rivers, lines, links,
     with open(os.path.join(OUT, f"plates{tag}.json"), "w", encoding="utf-8") as fh:
         json.dump(meta, fh, indent=1, ensure_ascii=False)
     write_mounts(tag, anchors, info)
+
+
+def plate_checks(ids, info, objs, plate, zcell, level, level_z, anchors, lines, band_z):
+    """Per meshed plate: watertight, bed fit (WP.BED_MAX), colours used (incl. black), inserts on a flat
+    underside with >= 1.4 mm above the hole, nothing of the weld chamfer / pockets on the top (no up-facing
+    face below the ocean surface), black line length."""
+    zb = np.asarray(level_z, np.float32)[level]
+    out = {}
+    for k in ids:
+        if k not in objs:
+            continue
+        v, f = objs[k]["v"], objs[k]["f"]
+        sl = plate_slice(plate, k)
+        m = plate[sl] == k
+        zs = zcell[sl][m]
+        used = [name for z0, z1, name in info[k]["colour_ranges"]
+                if (((zs > z0 + 1e-4) | (z0 <= 0)) & (zs <= z1 + 1e-4)).any()]
+        items = lines.get(k, [])
+        black = sum(float(np.hypot(*np.diff(xy, axis=0).T).sum()) for xy, _, _ in items)
+        if items:
+            used.append("black")
+        n = np.cross(v[f[:, 1]] - v[f[:, 0]], v[f[:, 2]] - v[f[:, 0]])
+        up = n[:, 2] > 0.3 * np.linalg.norm(n, axis=1)
+        top_min = float(v[f[up]][:, :, 2].min())
+        ins = []
+        for x, y in anchors.get(k, []):
+            c, r = to_px(x, y)
+            gr, gc = np.mgrid[int(r) - 8:int(r) + 9, int(c) - 8:int(c) + 9]
+            d = np.hypot(gr + 0.5 - r, gc + 0.5 - c) * CELL
+            ring = (d > INSERT_D / 2 + 0.3) & (d <= INSERT_OD / 2 + 1.0)
+            disk = d <= INSERT_OD / 2 + 1.0
+            flat = bool((zb[gr[ring], gc[ring]] == 0).all() and (plate[gr[disk], gc[disk]] == k).all())
+            skin = float(zcell[gr[disk], gc[disk]].min() - INSERT_DEPTH)
+            ins.append({"xy": [round(x, 2), round(y, 2)], "flat": flat, "skin_mm": round(skin, 2),
+                        "ok": flat and skin >= 1.4})
+        out[k] = {"watertight": bool(check_watertight(f)), "fits": bool(info[k]["fits"]),
+                  "size_mm": info[k]["size_mm"], "colours": used, "n_colours": len(used),
+                  "top_min_z": round(top_min, 2), "back_only": top_min >= OCEAN_T - 0.05,
+                  "inserts": ins, "black_mm": round(black)}
+    return out
+
+
+def print_checks(checks, info):
+    print("\n=== plate checks ===")
+    print(" id  set    size mm      fits wt  col  colours                       ins (skin mm)   back  black mm")
+    bad = []
+    for k, c in checks.items():
+        ins = " ".join(f"{i['skin_mm']:.1f}{'' if i['ok'] else '!'}" for i in c["inserts"]) or "-"
+        print(f"{k:3d}  {info[k]['set']:5s}  {c['size_mm'][0]:5.0f}x{c['size_mm'][1]:<5.0f}  "
+              f"{'y' if c['fits'] else 'N'}    {'y' if c['watertight'] else 'N'}   {c['n_colours']}    "
+              f"{'/'.join(c['colours']):28s}  {ins:14s}  {'y' if c['back_only'] else 'N'}     {c['black_mm']:6d}")
+        if not (c["fits"] and c["watertight"] and c["n_colours"] <= 4 and c["back_only"]
+                and all(i["ok"] for i in c["inserts"])):
+            bad.append(k)
+    print(f"checks: {'all plates ok' if not bad else 'PROBLEMS on ' + str(bad)} (bed limit {WP.BED_MAX:.0f} mm)")
+
+
+def write_overlay_lines(tag, ids, lines, info, objs):
+    """Black lines per plate for the non-planar overlay pass (gcode_overlay.add_overlay), one JSON file per
+    plate: exports/overlay_lines{tag}/P01.json ...
+    {"plate": k, "name", "frame": ..., "local_bbox": [0, 0, w, h], "bed_transform": 2x3,
+     "polylines": [{"kind": seam|border|lake|outline|graticule|text, "width": mm, "closed": bool,
+                    "xy": [[x, y], ...]}, ...]}
+    Frame "plate-local": the plate as it lies on the bed (bed_transform rotation applied), origin at the
+    lower left corner of the plate mesh's XY bbox, mm. So the bed coordinates of a slice are
+    to_bed(xy, placement_from_bbox(local_bbox, object_bboxes(gcode_3mf, plate)[name])). Seam and outline
+    lines are centred on the plate edge (half their width lies outside the plate)."""
+    d = os.path.join(OUT, f"overlay_lines{tag}")
+    os.makedirs(d, exist_ok=True)
+    n = 0
+    for k in ids:
+        if k not in objs:
+            continue
+        M = np.array(info[k]["bed_transform"])
+        vb = objs[k]["v"][:, :2] @ M[:, :2].T + M[:, 2]
+        lo, hi = vb.min(0), vb.max(0)
+        polys = []
+        for xy, w, kind in lines.get(k, []):
+            p = xy @ M[:, :2].T + M[:, 2] - lo
+            polys.append({"kind": LINE_KINDS[kind], "width": round(float(w), 3),
+                          "closed": bool(len(xy) > 2 and np.allclose(xy[0], xy[-1])),
+                          "xy": np.round(p, 3).tolist()})
+        doc = {"plate": k, "name": info[k]["name"], "frame": "plate-local mm, see world_map.write_overlay_lines",
+               "local_bbox": [0.0, 0.0, round(float(hi[0] - lo[0]), 3), round(float(hi[1] - lo[1]), 3)],
+               "bed_transform": info[k]["bed_transform"], "slots": info[k]["slots"], "polylines": polys}
+        with open(os.path.join(d, f"P{k:02d}.json"), "w", encoding="utf-8") as fh:
+            json.dump(doc, fh, ensure_ascii=False)
+        n += 1
+    return n
 
 
 def write_mounts(tag, anchors, info):
