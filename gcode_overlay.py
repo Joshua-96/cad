@@ -992,7 +992,17 @@ def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=4
     if t0:
         t1 = t0 + rep.time_s
         block.insert(1, f"M73 P{min(99, int(100 * t0 / t1))} R{int(round(rep.time_s / 60))}")
-    new_lines = head + block + lines[end_idx:]
+    tail = lines[end_idx:]
+    # the end G-code first lifts to max_layer_z + 0.8 (rendered for the original top) and then moves
+    # sideways to the cutter / parking position: keep that lift above the overlay beads as well
+    top = max(p[0][:, 2].max() for p in rep.paths)
+    for i, ln in enumerate(tail[:40]):
+        m = re.match(r"^(G[01] Z)([\d.]+)(.*)$", ln)
+        if m:
+            if float(m.group(2)) < top + 0.8:
+                tail[i] = f"{m.group(1)}{_f(top + 0.8)}{m.group(3)} ; raised above the overlay"
+            break
+    new_lines = head + block + tail
     gcode = "\n".join(new_lines).encode("utf-8")
     md5 = hashlib.md5(gcode).hexdigest().upper()
     with zipfile.ZipFile(gcode_3mf_in) as zin, zipfile.ZipFile(out_path, "w", zipfile.ZIP_DEFLATED) as zout:
