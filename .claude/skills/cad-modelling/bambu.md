@@ -95,32 +95,51 @@ with settings already applied, or needs more than one colour.
 
 ## Non-planar black overlay (`gcode_overlay.py`)
 
-Instead of a black inlay that needs a tool change in almost every top layer, print the base colours, then
-switch **once** to black and draw lines and lettering as a final pass that follows the printed relief.
-- **Use:** slice normally (without the black modifiers), then
-  `rep = add_overlay(sliced, out, plate, polylines, slot=4, width=0.45, height=0.25, colour="#161616", tray_id="GFA01")`
-  and `validate(out, plate, png=..., report=rep)`. `rep.summary()` reports kept and dropped mm and clearances.
-  Test case and example: `projects\overlay_test\overlay_test.py`.
+Instead of a black inlay that needs a tool change in almost every top layer, print the base colours and
+draw lines and lettering in black on top of the printed relief, following its surface (non-planar).
+- **Slot convention (the user's AMS):** A1 black, A2 brown, A3 green, A4 navy, all PLA. Order project
+  filaments 1:1 like this (filament_colour `#000000`, `#A87A55`, `#5E7A45`, `#0B2545`), so the mapping is
+  right whether Bambu maps by colour (Studio) or by index (printer screen / SD card). Black overlay =
+  filament 1. (The first test print had black as filament 4 with colour `#161616` everywhere in the
+  metadata and came out blue: most likely mapped by index to A4.)
+- **Use:** slice normally (without black modifiers), then
+  `rep = add_overlay(sliced, out, plate, polylines, slot=1, batches="auto", colour="#000000", tray_id="GFA01")`
+  and `validate(out, plate, png=..., report=rep)`. `rep.summary()`, `rep.passes` and `rep.drop_info`
+  report kept / dropped mm (with the reason: cone, body, off part, short), passes and clearances.
+  Test case: `projects\overlay_test\overlay_test.py`.
+- **Passes (`batches`):** `None` = one pass after the print. `"auto"` = passes during the print, inserted at
+  layer changes: every point gets a window of layer tops at which it is printable (its surface is
+  finished, the toolhead clears what is printed by then), and the fewest heights hitting every window are
+  chosen. Each pass changes to black, draws, changes back and restores position, retraction, fan, accel.
+  About 2 changes per pass; passes under `min_pass` (5 mm) are dropped again. A list of Z is also accepted.
 - **Polylines** are `[(xy (N, 2), width or None), …]` in **bed coordinates as sliced**. Map part-local
   coordinates with `placement_from_bbox(local_bbox, object_bboxes(sliced, plate)[name], rot_deg)` and
   `to_bed`. The bed bbox comes from `Metadata/plate_N.json`. `item_transforms(project_3mf)` is a cross-check.
   `write_project` shifts each mesh by its own xy minimum, so local bbox = the mesh bbox before that shift.
-- **Surface:** read from the plate's own G-code (all extrusions rasterised at 0.1 mm with their Z). It is the
-  exact stepped surface, including neighbouring objects. Nozzle tip = max surface under the tip disk +
-  `height`. On slopes the extrusion grows up to 2× to fill the wedge.
+- **Surface:** read from the plate's own G-code (all extrusions rasterised at 0.1 mm with their Z), plus the
+  beads of earlier passes. Nozzle tip = max surface under the tip disk + `height`; on slopes the extrusion
+  grows up to 2x to fill the wedge. Lines are clipped where they would hang in the air: surface drop within
+  the bead > `max_drop` (one layer + 0.15 mm, edges) or more than `max_air` (0.45 mm, i.e. 0.2 mm unfilled)
+  under the bead centre. Crossings in one pass ride on the earlier bead.
+- **Path ends:** slower first / last 1 mm (`ramp`, 50 %), at the end a 0.8 mm retract while wiping 2.5 mm
+  back over the bead (`retract`, `wipe`), then a 0.4 mm z-hop (`z_hop`) before the travel.
+- **Print result (2026-10-20, end-only pass, speed 20, fan 0.3, z_offset 0, slicer temperature):** clean,
+  even 0.45 mm bead, adheres (fingernail test passed). Fixed since then: droop past an edge, curls at path
+  ends. Keep `z_offset=0`; `-0.03` if adhesion ever fails.
 - **Tool change:** the plate's own `change_filament_gcode` (M620/M620.10 flush/T/M621), rendered from the
   CONFIG_BLOCK with the same variables as Bambu's GCode.cpp. It reproduces real slicer blocks byte for byte
-  (checked against 02.04 and 02.08 files). `M73 E`, header, `slice_info`, `plate_N.json`,
-  `filament_sequence.json` and the md5 are updated. The end G-code's first lift is raised above the overlay.
-- **Collision model** (`Toolhead`): it is conservative and not measured.
-  - Nozzle cone: 0.5 mm tip radius, 50° half-angle, out to 4 mm radius (Bambu's `MAX_OUTER_NOZZLE_RADIUS`).
-  - Body: a flat bottom 4.2 mm above the tip (`nozzle_height` of the P2S profile) over ±35 mm.
-  - So the default prints only where the relief within ±35 mm stays under about 3.7 mm. Everything else is
-    dropped and reported.
-  - **Measure the real toolhead** (duct and cover heights at distance from the nozzle) and pass
-    `Toolhead(body=((hx, hy, clearance), …))` with several zones. That is the main lever for more coverage.
-- Untested on the printer: bead adhesion on the cold top (`nozzle_temp`, `z_offset=-0.05`, `fan`),
-  firmware behaviour, and object skipping (the overlay is not inside M624/M625).
+  (checked against 02.04 and 02.08 files). `M73 E`, `M73 P/R`, header, `slice_info` (filament use,
+  `layer_filament_lists`), `plate_N.json`, `filament_sequence.json` and the md5 are updated. After a final
+  pass the end G-code's first lift is raised above the overlay.
+- **Collision model** (`Toolhead`): nozzle cone 0.5 mm tip radius, 50° half-angle, out to 4 mm radius;
+  housing measured on the P2S: flat bottom 4.2 mm above the tip, 28 mm to the left and > 46 mm to the right
+  (box -28..+50 mm in X, ±35 mm in Y assumed, depth not measured). Slopes steeper than ~40° next to a line
+  (the cone) cannot be printed in any pass; the body limit (relief < ~3.7 mm within the box) is what the
+  passes during the print get around.
+- **Validation** (`validate`): md5, tool changes, `M73 E`, clearances of every pass against what is printed
+  before it, air under the beads, and every later move (later paths, wipes, travels, tool changes, later
+  layers) against the beads already drawn (`later_moves_hits` must be 0).
+- Not covered: object skipping (the overlay is not inside M624/M625).
 
 ## Previewing multicolour parts (cadview)
 

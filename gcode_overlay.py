@@ -1,14 +1,15 @@
-"""Non-planar overlay pass for Bambu Lab sliced files (*.gcode.3mf): P2S + AMS, single nozzle.
+"""Non-planar overlay passes for Bambu Lab sliced files (*.gcode.3mf): P2S + AMS, single nozzle.
 
-After the last layer of a sliced plate, switch **once** to another AMS slot (black) and draw lines and
-lettering on top of the printed relief, following its surface (non-planar). This replaces black inlays
-that need a tool change in almost every layer.
+Draw lines and lettering in another AMS slot (black) on top of the printed relief, following its surface
+(non-planar), in a few passes during the print (``batches="auto"``) or one after it (``batches=None``).
+This replaces black inlays that need a tool change in almost every layer. Slot convention of the user's
+AMS: 1 black, 2 brown, 3 green, 4 navy (all PLA), so overlay = slot 1.
 
 API
 ---
     hf = heightfield_from_gcode(gcode)            # printed top surface from the sliced G-code itself
-    rep = add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=4,
-                      width=0.45, height=0.25, ...)   # -> OverlayReport (rep.summary())
+    rep = add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=1,
+                      width=0.45, height=0.25, batches="auto", ...)   # -> OverlayReport (rep.summary())
     info = validate(out_path, plate, png="check.png", report=rep)
 
 - ``polylines``: ``[(xy, width), ...]``, ``xy`` an (N, 2) array in mm in **bed coordinates as sliced**
@@ -20,20 +21,40 @@ API
   combined with it by ``max`` (never lowers the surface, so it can only make the check stricter).
 - Other parameters: ``tool`` (``Toolhead``, collision model), ``speed`` (mm/s, default 20),
   ``travel_speed``, ``fan`` (0..1), ``nozzle_temp`` (None = keep the slicer's), ``accel``, ``ds``
-  (resampling step, 0.25 mm), ``z_offset`` (added to the tip Z), ``min_piece`` (shorter kept pieces
-  are dropped, 1 mm), ``max_air`` (more air than this under the nozzle centre = hanging over an edge,
-  dropped as "off part", 0.6 mm), ``colour`` / ``tray_id`` (filament entry added to slice_info /
-  project settings when the slot was unused, e.g. "#000000", "GFA01").
+  (resampling step, 0.25 mm), ``z_offset`` (added to the tip Z; 0 printed fine), ``min_piece`` (shorter
+  kept pieces are dropped, 1 mm), ``colour`` / ``tray_id`` (filament entry added to slice_info / project
+  settings when the slot was unused, e.g. "#000000", "GFA01").
+- Edge clipping: ``max_air`` (0.45 mm between bead bottom and the surface under the nozzle centre; up to
+  ``height`` of that is filled by extra extrusion, so <= 0.2 mm stays unfilled) and ``max_drop``
+  (surface drop within the bead half-width, default layer height + 0.15). Beyond either the line would
+  hang over an edge and is clipped there ("off part").
+- Passes: ``batches`` (None = one pass after the print, "auto" = passes during the print, or a list of
+  Z), ``batch_margin`` (0.1 mm), ``min_pass`` (a pass with less than 5 mm is not worth two changes; its
+  pieces are moved or dropped).
+- Path ends: ``ramp`` / ``ramp_factor`` (first and last 1 mm at 50 % speed), ``retract`` / ``wipe`` /
+  ``wipe_speed`` (0.8 mm retract while wiping 2.5 mm back over the own bead at 30 mm/s), ``z_hop`` (0.4).
 - Coordinate helpers: ``object_bboxes(gcode_3mf, plate)`` (bed bbox per object from
   ``Metadata/plate_N.json``, present in sliced files), ``item_transforms(project_3mf)`` (build item x
   component transform per object from an unsliced project 3MF), ``placement_from_bbox(local_bbox,
   bed_bbox, rot_deg)`` and ``to_bed(xy, matrix)``.
 
+Passes
+------
+A pass at height Z runs at a layer change, after the layer at Z is finished (after its wipe and
+retraction, before the next layer's change G-code). It draws every piece whose surface is finished
+(nothing printed above it later: tip <= Z - ``batch_margin``) and that the toolhead clears against what
+is printed by then plus the beads of earlier passes. ``batches="auto"`` gives every point a window of
+layer tops at which it is printable and picks the fewest heights hitting all windows (interval
+stabbing). Within a pass, pieces are ordered greedily; where one crosses an earlier bead it rides on it
+(+ height). A mid-print pass ends by changing back to the filament in use, travelling to where the
+slicer left the nozzle (at a safe Z, then down) and restoring its retraction, fan, acceleration and feed
+rate. A final pass (after the print) goes before ``; MACHINE_END_GCODE_START``.
+
 What is written into the plate
 ------------------------------
-Inserted after the last layer, before ``; MACHINE_END_GCODE_START`` (the hotend is still hot, the bed
-still on; fans, spaghetti detector and power-loss recovery were already switched off by the slicer):
-1. ``; CHANGE_LAYER`` with one extra layer (M73 L / M991 notify), so Bambu Studio's preview shows it.
+Per pass (for a final pass the hotend is still hot and the bed on; fans, spaghetti detector and
+power-loss recovery were already switched off by the slicer):
+1. Final pass only: ``; CHANGE_LAYER`` with one extra layer (M73 L / M991 notify) for the preview.
 2. Retract to ``retract_length_toolchange``, then the printer's own ``change_filament_gcode`` rendered
    from the plate's CONFIG_BLOCK with the same variables Bambu Studio's GCode.cpp sets (M620 S<n>A ...
    M620.10 flush with L = flush_volumes_matrix[cur][slot] * flush_multiplier / 2.4053 (min 100 mm^3),
@@ -44,16 +65,16 @@ still on; fans, spaghetti detector and power-loss recovery were already switched
    ``tip_radius + ds/2``, so the linear Z between two samples never dips into a layer step).
    E = width * h * length(3D) / filament area * flow ratio, h = tip - surface under the nozzle centre,
    clamped to [height, 2 height] (on slopes / layer steps the tip rides on the high side; the extra
-   material fills the wedge below instead of the bead hanging in air). Greedy nearest-neighbour order. Travel:
-   lift vertically, move at a Z that clears the toolhead model along the whole travel line, descend
-   vertically. Retract between paths.
+   material fills the wedge below instead of the bead hanging in air). Travel: lift vertically, move
+   at a Z that clears the toolhead model along the whole travel line, descend vertically. Path ends:
+   slower ramp, wipe back over the bead while retracting, z-hop.
 4. Metadata: G-code md5, header (layers, time, filament use), ``M73 P/R`` progress rescaled,
    ``slice_info.config`` (prediction, weight, used_m/used_g, filament entry added if the slot was not
    used, layer_filament_lists), ``filament_sequence.json``, ``plate_N.json`` filament ids/colours.
 
 Note on Z: G-code Z is the nozzle tip. A bead of ``height`` fills [surface, surface + height], so the
 tip runs at surface + height (not surface + height / 2, which would squash it to twice the width).
-Use ``z_offset`` (e.g. -0.05) for more squish / adhesion.
+Printed 2026-10-20 with z_offset 0: clean 0.45 mm bead, adheres. Use -0.03 only if it ever does not.
 
 Toolhead model (collision check) and sources
 --------------------------------------------
@@ -65,23 +86,21 @@ Conservative, lower envelope of the toolhead relative to the nozzle tip (z up fr
   cone, the only part narrow enough to sit beside an object rising less than nozzle_height"
   (src/libslic3r/Print.cpp, compacted wipe tower clearance).
 - Everything else (heater block / silicone sock, part-cooling duct, toolhead cover): a flat bottom at
-  ``4.2 mm`` above the tip over a rectangle of +-35 mm around the nozzle (``body``). Source: the P2S
-  machine profile ``"nozzle_height": "4.2"`` (resources/profiles/BBL/machine/Bambu Lab P2S 0.4
-  nozzle.json; "The height of nozzle tip", src/libslic3r/PrintConfig.cpp). Bambu uses it to let the
-  whole toolhead pass over objects lower than 4.2 mm (Arrange.cpp ``all_objects_are_short``,
-  Print.cpp). The real duct/cover is likely higher away from the nozzle, but no measured P2S geometry
-  was found (web search, Bambu wiki, MakerWorld, forum: none publish it), so the whole footprint is
-  assumed at 4.2 mm. The +-35 mm footprint is an estimate of the P2S toolhead outline (not
-  published); the profile's ``extruder_clearance_max_radius`` (72 mm) is the gantry envelope for
-  sequential printing, not the toolhead's lower outline. **Measure your printer and pass a
-  ``Toolhead(body=((hx, hy, clearance), ...))`` with several zones to relax this.**
+  ``4.2 mm`` above the tip (``body``). Measured on the user's P2S from the front: housing bottom 4-4.5 mm
+  above the tip, 28 mm to the left and > 46 mm to the right of the nozzle -> box x -28..+50 mm, y +-35 mm
+  (depth not measured). Source for 4.2: the P2S machine profile ``"nozzle_height": "4.2"``
+  (resources/profiles/BBL/machine/Bambu Lab P2S 0.4 nozzle.json; Bambu lets the whole toolhead pass over
+  objects lower than that, Arrange.cpp ``all_objects_are_short``). The profile's
+  ``extruder_clearance_max_radius`` (72 mm) is the gantry envelope for sequential printing, not the
+  toolhead's lower outline. ``Toolhead(body=((x0, x1, y0, y1, clearance), ...))`` takes several zones.
 - Margins: 0.15 mm on the cone, 0.5 mm on the body, 1.0 mm on travel moves.
-Consequence: with the default model a line is only printable where the printed surface within
-+-35 mm stays below tip + 3.7 mm, i.e. the local relief is < ~3.9 mm. Dropped pieces are reported.
+Consequence: a single pass after the print can only print where the printed surface in the box stays
+below tip + 3.7 mm; passes during the print get around that (only what is printed by then counts).
+Slopes steeper than ~40 deg right next to a line (the cone) cannot be printed in any pass. Dropped
+pieces are reported with the reason (``rep.drop_info``: cone, body, off part, short).
 
-Risks: adhesion of a 0.25 mm bead on cooled PLA (part fan is reduced, ``nozzle_temp`` can raise the
-temperature); the firmware may still check things we cannot test (we cannot print); object skipping
-(M624/M625) does not cover the overlay.
+Risks: mid-print passes not yet test-printed (the end-only pass was); object skipping (M624/M625) does
+not cover the overlay.
 """
 import hashlib
 import json
@@ -1365,7 +1384,7 @@ def _patch_slice_info(xml, plate, slot, cfg, add_m, add_g, t_add, layers, tray_i
     return xml.replace(m.group(0), blk)
 
 
-def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=4, width=0.45, height=0.25,
+def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=1, width=0.45, height=0.25,
                 tool=None, speed=20.0, travel_speed=200.0, fan=0.3, nozzle_temp=None, accel=1000, ds=0.25,
                 z_offset=0.0, min_piece=1.0, colour=None, tray_id=None, cell=0.1, max_air=0.45, max_drop=None,
                 batches=None, batch_margin=0.1, min_pass=5.0, retract=0.8, wipe=2.5, wipe_speed=30.0, z_hop=0.4,
