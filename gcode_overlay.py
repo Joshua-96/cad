@@ -109,10 +109,18 @@ class Toolhead:
     tip_radius: float = 0.5
     cone_half_angle: float = 50.0
     cone_radius: float = 4.0
-    body: tuple = ((35.0, 35.0, 4.2),)      # (half extent x, half extent y, height above the tip)
+    # zones of the housing: (half x, half y, clearance) or (x_min, x_max, y_min, y_max, clearance), mm
+    # relative to the nozzle, clearance = height of the zone's flat bottom above the tip. Default: P2S
+    # measured from the front (photos 2026-10-20): housing 28 mm left (-X), > 46 mm right (+X), its
+    # bottom ~4-4.5 mm above the tip (profile: 4.2); depth (Y) not measured, +-35 assumed.
+    body: tuple = ((-28.0, 50.0, -35.0, 35.0, 4.2),)
     margin_cone: float = 0.15
     margin_body: float = 0.5
     margin_travel: float = 1.0
+
+    def boxes(self):
+        """Body zones as (x_min, x_max, y_min, y_max, clearance)."""
+        return [b if len(b) == 5 else (-b[0], b[0], -b[1], b[1], b[2]) for b in self.body]
 
     def cone_z(self, d):
         """Height above the tip of the lowest toolhead point at horizontal distance d (d <= cone_radius)."""
@@ -177,6 +185,20 @@ class HeightField:
             size = (2 * int(math.ceil(hy / self.cell)) + 1, 2 * int(math.ceil(hx / self.cell)) + 1)
             self._filters[key] = ndimage.maximum_filter(self.z, size=size, mode="constant", cval=0.0)
         return self._filters[key]
+
+    def maxfilter_box(self, x0, x1, y0, y1):
+        """Max over the rectangle [x0, x1] x [y0, y1] (mm, relative) around every cell (covers it)."""
+        c = self.cell
+        out = self.maxfilter((x1 - x0) / 2 + c, (y1 - y0) / 2 + c)
+        sx, sy = int(round((x0 + x1) / 2 / c)), int(round((y0 + y1) / 2 / c))
+        if sx == 0 and sy == 0:
+            return out
+        res = np.zeros_like(out)               # res[iy, ix] = out[iy + sy, ix + sx] (0 outside)
+        ny, nx = out.shape
+        ya, yb, xa, xb = max(0, -sy), min(ny, ny - sy), max(0, -sx), min(nx, nx - sx)
+        if ya < yb and xa < xb:
+            res[ya:yb, xa:xb] = out[ya + sy:yb + sy, xa + sx:xb + sx]
+        return res
 
     def combine(self, other):
         """max with a callable f(x, y) or another HeightField (sampled at this grid's cell centres)."""
@@ -636,11 +658,11 @@ class _Checker:
         self.r_contact = tool.tip_radius + 0.5 * ds    # linear Z between samples ds apart stays above
         dy, dx, d = hf.offsets(tool.tip_radius, tool.cone_radius + hf.cell)
         self.cone = (dy, dx, tool.cone_z(np.maximum(d - hf.cell, 0.0)))
-        self.bodies = [(hf.maxfilter(hx + hf.cell, hy + hf.cell), clr) for hx, hy, clr in tool.body]
+        self.bodies = [(hf.maxfilter_box(x0, x1, y0, y1), clr) for x0, x1, y0, y1, clr in tool.boxes()]
         cr = tool.cone_radius + 1.0
         tz = hf.maxfilter(cr, cr) + tool.margin_travel
-        for hx, hy, clr in tool.body:
-            tz = np.maximum(tz, hf.maxfilter(hx + 1.0, hy + 1.0) - clr + tool.margin_travel)
+        for x0, x1, y0, y1, clr in tool.boxes():
+            tz = np.maximum(tz, hf.maxfilter_box(x0 - 1, x1 + 1, y0 - 1, y1 + 1) - clr + tool.margin_travel)
         # one more cell: G-code rounds X/Y to 0.001 mm, which can land in the neighbouring cell
         self.travel_z_exact = tz
         self.travel_z = ndimage.maximum_filter(tz, size=3, mode="nearest")
