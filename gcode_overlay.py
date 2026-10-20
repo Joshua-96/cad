@@ -583,11 +583,12 @@ def to_bed(xy, matrix):
 @dataclass
 class OverlayReport:
     paths: list = field(default_factory=list)       # kept: (N x 4 [x, y, tip z, bead h], width, closed)
-    dropped: list = field(default_factory=list)     # (xy (N, 2), "collision" | "off_part" (or over an edge))
+    dropped: list = field(default_factory=list)     # (xy (N, 2), "collision" | "off_part" | "short")
     length_in: float = 0.0
     length_kept: float = 0.0
-    dropped_collision: float = 0.0
-    dropped_off_part: float = 0.0
+    dropped_collision: float = 0.0                  # toolhead model would hit the print
+    dropped_off_part: float = 0.0                   # off the part or hanging over an edge (max_air)
+    dropped_short: float = 0.0                      # remaining piece shorter than min_piece
     min_clear_cone: float = float("inf")
     min_clear_body: float = float("inf")
     travel_mm: float = 0.0
@@ -601,12 +602,13 @@ class OverlayReport:
 
     @property
     def length_dropped(self):
-        return self.dropped_collision + self.dropped_off_part
+        return self.dropped_collision + self.dropped_off_part + self.dropped_short
 
     def summary(self):
         return (f"overlay slot {self.slot}: {len(self.paths)} paths, {self.length_kept:.0f} of "
                 f"{self.length_in:.0f} mm printed, dropped {self.length_dropped:.0f} mm "
-                f"(collision {self.dropped_collision:.0f}, off part {self.dropped_off_part:.0f}), "
+                f"(collision {self.dropped_collision:.0f}, off part/edge {self.dropped_off_part:.0f}, "
+                f"too short {self.dropped_short:.1f}), "
                 f"min clearance cone {self.min_clear_cone:.2f} / body {self.min_clear_body:.2f} mm, "
                 f"travel {self.travel_mm:.0f} mm, E {self.e_mm:.0f} mm + flush {self.flush_mm:.0f} mm, "
                 f"+{self.time_s / 60:.1f} min, tool changes {self.toolchanges_before} -> {self.toolchanges_after}")
@@ -632,14 +634,16 @@ class _Checker:
     def __init__(self, hf, tool, ds):
         self.hf, self.tool, self.ds = hf, tool, ds
         self.r_contact = tool.tip_radius + 0.5 * ds    # linear Z between samples ds apart stays above
-        dy, dx, d = hf.offsets(self.r_contact + hf.cell, tool.cone_radius + hf.cell)
+        dy, dx, d = hf.offsets(tool.tip_radius, tool.cone_radius + hf.cell)
         self.cone = (dy, dx, tool.cone_z(np.maximum(d - hf.cell, 0.0)))
         self.bodies = [(hf.maxfilter(hx + hf.cell, hy + hf.cell), clr) for hx, hy, clr in tool.body]
         cr = tool.cone_radius + 1.0
         tz = hf.maxfilter(cr, cr) + tool.margin_travel
         for hx, hy, clr in tool.body:
             tz = np.maximum(tz, hf.maxfilter(hx + 1.0, hy + 1.0) - clr + tool.margin_travel)
-        self.travel_z = tz
+        # one more cell: G-code rounds X/Y to 0.001 mm, which can land in the neighbouring cell
+        self.travel_z_exact = tz
+        self.travel_z = ndimage.maximum_filter(tz, size=3, mode="nearest")
 
     def contact(self, xy):
         return self.hf.max_disk(xy, self.r_contact)
@@ -672,7 +676,7 @@ def plan_paths(polylines, hf, tool, width, height, ds=0.25, z_offset=0.0, min_pi
         if len(xy) < 2:
             continue
         closed = bool(np.allclose(xy[0], xy[-1]))
-        pts = _resample(xy, ds)
+        pts = np.round(_resample(xy, ds), 3)            # G-code precision: check what is written
         seg = _seg_len(pts)
         rep.length_in += seg.sum()
         tip = chk.contact(pts) + height + z_offset
@@ -685,7 +689,9 @@ def plan_paths(polylines, hf, tool, width, height, ds=0.25, z_offset=0.0, min_pi
         on = (under > material_min) & (tip - z_offset - height - under <= max_air)
         cone, body = chk.clearance(pts, tip)
         ok = on & (cone >= tool.margin_cone) & (body >= tool.margin_body)
-        seg_ok = ok[:-1] & ok[1:]
+        # also check the segment midpoints (the tip moves linearly between samples)
+        cone_m, body_m = chk.clearance(0.5 * (pts[:-1] + pts[1:]), 0.5 * (tip[:-1] + tip[1:]))
+        seg_ok = ok[:-1] & ok[1:] & (cone_m >= tool.margin_cone) & (body_m >= tool.margin_body)
         # runs of good segments -> pieces; shorter than min_piece -> dropped
         edges = np.flatnonzero(np.diff(np.r_[0, seg_ok.astype(np.int8), 0]))
         keep = np.zeros_like(seg_ok)
@@ -694,17 +700,23 @@ def plan_paths(polylines, hf, tool, width, height, ds=0.25, z_offset=0.0, min_pi
                 keep[a:b] = True
                 xyz = np.column_stack([pts[a:b + 1], tip[a:b + 1], h_eff[a:b + 1]])
                 rep.paths.append((xyz, w, closed and a == 0 and b == len(seg)))
-                rep.min_clear_cone = min(rep.min_clear_cone, float(cone[a:b + 1].min()))
-                rep.min_clear_body = min(rep.min_clear_body, float(body[a:b + 1].min()))
+                rep.min_clear_cone = min(rep.min_clear_cone, float(cone[a:b + 1].min()), float(cone_m[a:b].min()))
+                rep.min_clear_body = min(rep.min_clear_body, float(body[a:b + 1].min()), float(body_m[a:b].min()))
         rep.length_kept += seg[keep].sum()
         edges = np.flatnonzero(np.diff(np.r_[0, (~keep).astype(np.int8), 0]))
+        hit = (cone < tool.margin_cone) | (body < tool.margin_body)
+        hit_m = (cone_m < tool.margin_cone) | (body_m < tool.margin_body)
         for a, b in zip(edges[::2], edges[1::2]):
-            off = (~on[a:b + 1]).mean() > 0.5
-            rep.dropped.append((pts[a:b + 1], "off_part" if off else "collision"))
-            if off:
-                rep.dropped_off_part += seg[a:b].sum()
+            if (under[a:b + 1] <= material_min).mean() > 0.5:
+                why = "off_part"                     # mostly beside the part
+            elif hit[a:b + 1].any() or hit_m[a:b].any():
+                why = "collision"
+            elif not on[a:b + 1].all():
+                why = "off_part"                     # hanging over an edge
             else:
-                rep.dropped_collision += seg[a:b].sum()
+                why = "short"
+            rep.dropped.append((pts[a:b + 1], why))
+            setattr(rep, f"dropped_{why}", getattr(rep, f"dropped_{why}") + seg[a:b].sum())
     rep._checker = chk
     return rep
 
@@ -1077,7 +1089,7 @@ def validate(gcode_3mf, plate=1, png=None, tool=None, report=None, height=None, 
     on = hf.at(pts[:, :2]) > 0.05
     if travel_pts:
         tp, tz = np.vstack(travel_pts), np.concatenate(travel_z)
-        travel_clear = float((tz - (hf.at(tp, chk.travel_z) - tool.margin_travel)).min())
+        travel_clear = float((tz - (hf.at(tp, chk.travel_z_exact) - tool.margin_travel)).min())
     else:
         travel_clear = float("nan")
     length = float(sum(_seg_len(p).sum() for p in paths))
@@ -1117,12 +1129,14 @@ def _plot(png, hf, paths, report, info, pts, height):
     for i, p in enumerate(paths):
         ax.plot(p[:, 0], p[:, 1], color="#111111", lw=1.6, label="overlay (printed)" if i == 0 else None)
     if report:
-        first = {"collision": True, "off_part": True}
+        style = {"collision": ("#d62728", "dropped (toolhead collision)"),
+                 "off_part": ("#ff7f0e", "dropped (off part / over an edge)"),
+                 "short": ("#9467bd", "dropped (piece too short)")}
+        seen = set()
         for d, why in report.dropped:
-            col = "#d62728" if why == "collision" else "#ff7f0e"
-            ax.plot(d[:, 0], d[:, 1], color=col, lw=1.6, ls="--",
-                    label=f"dropped ({why.replace('_', ' ')})" if first[why] else None)
-            first[why] = False
+            col, lab = style[why]
+            ax.plot(d[:, 0], d[:, 1], color=col, lw=1.6, ls="--", label=None if why in seen else lab)
+            seen.add(why)
     ax.set_aspect("equal")
     ax.set_xlabel("bed X (mm)")
     ax.set_ylabel("bed Y (mm)")
