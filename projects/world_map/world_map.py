@@ -1178,7 +1178,7 @@ def main(argv=None):
                   level_z, weld)
     report(info, ids, plate, seams, seam_len, links, anchors, anchored, area, elev, elev_mean, land, high,
            white, country, names, feats, band_z, mode, zc, objs, log)
-    if not tag:
+    if mode == BLACK_MODE:                       # the partition is the same in test runs
         render_overview(plate, land, ocean, seams, tile, country, info, anchors, ids)
     log("done")
 
