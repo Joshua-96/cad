@@ -6,7 +6,7 @@ parallels. plan() finds the one with the smallest cost by dynamic programming ov
 
     cost = seam length (weighted: x (1 + W_LAND on land + W_RELIEF in steep relief))
          + PLATE_COST per plate + ACUTE_COST per tile corner under CORNER_MIN
-         + WHITE_COST per mm^2 of high mountains (> 3500 m) on a plate that also holds ocean
+         + WHITE_COST per mm^2 of high mountains (white band) on a plate that also holds ocean
 
 A tile must fit the bed (bbox, or its minimum rotated rectangle, <= MAX_PIECE) and be >= MIN_WIDTH wide.
 Tiles without ocean become "white plates" (green / brown / white / black); all others are "blue plates"
@@ -14,16 +14,17 @@ Tiles without ocean become "white plates" (green / brown / white / black); all o
 leaves whose plate is only the land: their seam on the ocean side follows the coast COAST_OFFSET inland
 and the ocean goes to the neighbouring blue plates.
 
-plate_raster() turns the tiles into a label raster: acute tile corners (< CORNER_MIN) are cut by a short
-straight seam that meets the other seam at CORNER_FIX; small country pieces cut off by a graticule seam
-are moved to the plate holding the rest of the country when that makes the seam follow the (simple)
-border; finally every plate is one connected piece.
+plate_raster() turns the tiles into a label raster: small country pieces cut off by a graticule seam are
+moved to the plate holding the rest of the country when that makes the seam follow the (simple) border;
+acute plate corners and thin necks are opened with a CORNER_R disc and the cut-off tip goes to the
+neighbouring plate (a rounded corner instead of a sliver); finally every plate is one connected piece.
+
+choose_anchors() picks the plates that get M5 heat-set inserts (0..2 each): every other plate must share
+enough seam with anchored plates (it hangs on them via the welds).
 """
 import numpy as np
 import shapely
-from PIL import Image, ImageDraw
 from scipy import ndimage
-from shapely.geometry import Point, Polygon
 
 DLON, DLAT = 5.0, 2.5       # graticule step for seams (deg)
 MAX_PIECE = 235.0           # plate bbox edge (or rotated rectangle edge) on the P2S bed (256)
@@ -32,10 +33,9 @@ PLATE_COST = 250.0          # mm of seam one extra plate is worth (big plates pr
 W_LAND, W_RELIEF = 0.5, 1.5  # seam cost factors: through land, through steep relief
 ACUTE_COST = 80.0
 SLIM_WIDTH, SLIM_COST = 120.0, 3.0   # plates narrower than SLIM_WIDTH cost SLIM_COST per mm below it
-CORNER_MIN = 50.0           # tile corners sharper than this get a corner cut
-CORNER_FIX = 75.0           # ... so the seam meets the other seam at this angle
-CORNER_L = 18.0             # length of the cut-off along the bent seam (mm)
-WHITE_ELEV = 3500.0
+CORNER_MIN = 50.0           # tile corners sharper than this cost ACUTE_COST in the plan
+CORNER_R = 5.0              # opening radius (mm): tips of corners < ~60 deg and necks < 2 R move to the neighbour
+CORNER_AREA = (0.4, 40.0)   # ... only cut-offs between these multiples of R^2 (90 deg corners lose 0.21 R^2)
 WHITE_COST = 1.0            # per mm^2 of high mountain printed brown
 WHITE_MIN = 20.0            # mm^2: a tile without ocean but with less white is just a blue-less plate
 LAND_ONLY = [(-85.0, -60.0, -35.0, -5.0)]   # Andes: land of this tile = white plate, ocean to the neighbours
@@ -43,6 +43,10 @@ COAST_OFFSET = 1.0          # mm: coast seam of a land-only plate runs this far 
 SPECK = 20.0                # mm^2: enclosed ocean specks (gaps between country polygons) become land
 CLAIM_MAX = 2500.0          # mm^2: a country piece up to this size may move to its country's main plate
 CLAIM_GAIN = 1.3            # ... if the border seam is at most this much longer than the graticule seam
+ANCHOR_N = (7, 12)          # heat-set inserts for the whole map
+ANCHOR_SEAM = 120.0         # mm of seam an unanchored plate shares with anchored ones (or half its seams)
+ANCHOR_TWO = 30000.0        # mm^2: anchored plates from this size get two inserts (while within ANCHOR_N)
+ANCHOR_EDGE = 15.0          # mm from the plate edge (links, weld groove)
 
 
 class Grid:
@@ -258,3 +262,279 @@ def leaf_candidates(g, lons, lats):
         good = (np.maximum(s1, s2) <= MAX_PIECE) & (np.minimum(s1, s2) >= MIN_WIDTH)
         out.update({k: float(w_) for k, o, w_ in zip(keys, good, np.minimum(s1, s2)) if o})
     return out
+
+
+# --- label raster --------------------------------------------------------------------
+def _fill(lab, target, source):
+    """Cells in `target` get the label of the nearest `source` cell (in place)."""
+    if target.any() and source.any():
+        _, (ir, ic) = ndimage.distance_transform_edt(~source, return_indices=True)
+        lab[target] = lab[ir[target], ic[target]]
+
+
+def _largest(mask):
+    lab, n = ndimage.label(mask)
+    if n <= 1:
+        return mask
+    return lab == np.argmax(ndimage.sum(mask, lab, np.arange(1, n + 1))) + 1
+
+
+def _edges(a, b):
+    """Number of 4-neighbour cell pairs with one cell in a and the other in b."""
+    return int((a[:, :-1] & b[:, 1:]).sum() + (b[:, :-1] & a[:, 1:]).sum()
+               + (a[:-1, :] & b[1:, :]).sum() + (b[:-1, :] & a[1:, :]).sum())
+
+
+def _corners(g, mask, r0=0, c0=0):
+    """Cell corner points (mm) of the boundary cells of a mask (sub-raster at r0, c0)."""
+    edge = mask & ~ndimage.binary_erosion(mask)
+    r, c = np.nonzero(edge)
+    r, c = r + r0, c + c0
+    pts = [(g.X0 + (c + dc) * g.CELL, g.Y0 - (r + dr) * g.CELL) for dr in (0, 1) for dc in (0, 1)]
+    return np.column_stack([np.concatenate([p[0] for p in pts]), np.concatenate([p[1] for p in pts])])
+
+
+def _hull(pts):
+    return np.asarray(shapely.MultiPoint(pts).convex_hull.exterior.coords)
+
+
+def plate_raster(g, tiles, lon, lat, country, inside, log=print):
+    """Tiles -> (tile raster, plate raster); 0 outside the map, plates 1..n in tile order."""
+    land = country > 0
+    tile = np.zeros(country.shape, np.int32)
+    for k, t in enumerate(tiles, 1):
+        lo0, lo1, la0, la1 = t["ll"]
+        m = inside & (lon >= lo0) & ((lon < lo1) | (lo1 >= 180)) & (lat >= la0) & ((lat < la1) | (la1 >= 90))
+        tile[m] = k
+    _fill(tile, inside & (tile == 0), tile > 0)
+    plate = tile.copy()
+    for k, t in enumerate(tiles, 1):
+        if t["land_only"]:
+            # ocean (and a COAST_OFFSET strip, islands) goes to the tile beyond the nearer meridian
+            lo0, lo1 = t["ll"][:2]
+            m = plate == k
+            rest = m & ~_largest(m & (ndimage.distance_transform_edt(land) * g.CELL > COAST_OFFSET))
+            lo2 = np.where(lon[rest] < (lo0 + lo1) / 2, lo0 - 1e-3, lo1 + 1e-3)
+            la2 = lat[rest]
+            new = np.zeros(len(lo2), np.int32)
+            for j, u in enumerate(tiles, 1):
+                a0, a1, b0, b1 = u["ll"]
+                new[(lo2 >= a0) & (lo2 < a1) & (la2 >= b0) & ((la2 < b1) | (b1 >= 90)) & (j != k)] = j
+            plate[rest] = new
+            _fill(plate, inside & (plate == 0), (plate > 0) & (plate != k))
+    no_ocean = {k for k, t in enumerate(tiles, 1) if t["white"]}
+    hulls = {k: _hull(_corners(g, plate == k)) for k in range(1, len(tiles) + 1)}
+    n = _claims(g, plate, country, land, tiles, hulls)
+    log(f"plates: {n} country pieces moved to their country's plate (seam on the border)")
+    n, kept = _open_corners(g, plate, land, no_ocean, hulls)
+    log(f"plates: {n} acute corners / necks opened (R {CORNER_R} mm), {kept} tips kept (no neighbour fits)")
+    _one_piece(g, plate, inside, land, no_ocean)
+    return tile, plate
+
+
+def _receiver(g, ps, part, k, land_s, no_ocean, hulls, r0, c0):
+    """Neighbour plate that takes `part` (cells of plate k, sub-raster at r0, c0): most shared edge, must
+    still fit the bed, white plates take no ocean. Updates its hull. None if there is none."""
+    ring = ndimage.binary_dilation(part) & ~part & (ps > 0) & (ps != k)
+    if not ring.any():
+        return None
+    nb, cnt = np.unique(ps[ring], return_counts=True)
+    wet = (part & ~land_s).any()
+    pts = _corners(g, part, r0, c0)
+    for j in nb[np.argsort(-cnt)]:
+        if wet and j in no_ocean:
+            continue
+        if hulls is not None:
+            hp = np.vstack([hulls[j], pts])
+            if not fit_on_bed(hp)[0]:
+                continue
+            hulls[j] = _hull(hp)
+        return int(j)
+    return None
+
+
+def _claims(g, plate, country, land, tiles, hulls):
+    a = g.CELL ** 2
+    moved = 0
+    pairs = np.unique(np.column_stack([country[land], plate[land]]), axis=0)
+    multi = [c for c in np.unique(pairs[:, 0]) if (pairs[:, 0] == c).sum() > 1]
+    for cid in multi:
+        cm = country == cid
+        sl = ndimage.find_objects(cm.astype(np.int8))[0]
+        sl = tuple(slice(max(s.start - 2, 0), s.stop + 2) for s in sl)
+        cms, ps = cm[sl], plate[sl]
+        ids, cnt = np.unique(ps[cms], return_counts=True)
+        main = ids[np.argmax(cnt)]
+        if tiles[main - 1]["land_only"]:
+            continue
+        for p in ids:
+            if p == main or tiles[p - 1]["land_only"]:
+                continue
+            lab, nc = ndimage.label(cms & (ps == p))
+            for i in range(1, nc + 1):
+                piece = lab == i
+                if piece.sum() * a > CLAIM_MAX:
+                    continue
+                old = _edges(piece, ps == main)
+                new = _edges(piece, (ps == p) & ~piece)
+                if old == 0 or new > CLAIM_GAIN * old:
+                    continue
+                pts = np.vstack([hulls[main], _corners(g, piece, sl[0].start, sl[1].start)])
+                if not fit_on_bed(pts)[0]:
+                    continue
+                ps[piece] = main
+                hulls[main] = _hull(pts)
+                moved += 1
+    return moved
+
+
+def _open_corners(g, plate, land, no_ocean, hulls):
+    r = CORNER_R / g.CELL
+    lo, hi = CORNER_AREA[0] * CORNER_R ** 2, CORNER_AREA[1] * CORNER_R ** 2
+    moved = kept = 0
+    for k in np.unique(plate[plate > 0]):
+        sl = ndimage.find_objects((plate == k).astype(np.int8))[0]
+        sl = tuple(slice(max(s.start - 3, 0), s.stop + 3) for s in sl)
+        ps = plate[sl]
+        m = ps == k
+        core = ndimage.distance_transform_edt(m) > r
+        cut = m & ~(ndimage.distance_transform_edt(~core) <= r)
+        lab, nc = ndimage.label(cut)
+        for i in range(1, nc + 1):
+            tip = lab == i
+            area = tip.sum() * g.CELL ** 2
+            if not lo <= area <= hi:
+                continue
+            j = _receiver(g, ps, tip, k, land[sl], no_ocean, hulls, sl[0].start, sl[1].start)
+            if j is None:
+                kept += 1 if (ndimage.binary_dilation(tip) & (ps > 0) & (ps != k)).any() else 0
+                continue
+            ps[tip] = j
+            moved += 1
+    return moved, kept
+
+
+def _one_piece(g, plate, inside, land, no_ocean):
+    """Every plate one 4-connected piece: stray parts go to the neighbour they share most edge with."""
+    for _ in range(4):
+        changed = False
+        for k in np.unique(plate[plate > 0]):
+            sl = ndimage.find_objects((plate == k).astype(np.int8))[0]
+            sl = tuple(slice(max(s.start - 1, 0), s.stop + 1) for s in sl)
+            ps = plate[sl]
+            lab, nc = ndimage.label(ps == k)
+            if nc <= 1:
+                continue
+            big = np.argmax(ndimage.sum(ps == k, lab, np.arange(1, nc + 1))) + 1
+            for i in range(1, nc + 1):
+                if i == big:
+                    continue
+                part = lab == i
+                j = _receiver(g, ps, part, k, land[sl], no_ocean, None, 0, 0)
+                if j is not None:
+                    ps[part] = j
+                    changed = True
+        _fill(plate, inside & (plate == 0), plate > 0)
+        if not changed:
+            return
+
+
+def plate_fit(g, mask, r0=0, c0=0):
+    """fit_on_bed for a plate mask: (fits, rotation deg, (w, h)) and the rotation centre (mm)."""
+    pts = _corners(g, mask, r0, c0)
+    fits, rot, wh = fit_on_bed(pts)
+    t = np.radians(rot)
+    rp = pts @ np.array([[np.cos(t), np.sin(t)], [-np.sin(t), np.cos(t)]])
+    cen = (rp.min(0) + rp.max(0)) / 2
+    return fits, rot, wh, cen
+
+
+def bed_transform(rot, cen, bed=256.0):
+    """2x3 matrix global mm -> bed mm: rotate by `rot`, rotated bbox centre to the bed centre."""
+    t = np.radians(rot)
+    rm = np.array([[np.cos(t), -np.sin(t)], [np.sin(t), np.cos(t)]])
+    return np.column_stack([rm, np.array([bed / 2, bed / 2]) - cen])
+
+
+def neck_width(mask, cell):
+    """Narrowest neck (mm): 2 r at the smallest r where the erosion by r splits into two parts of
+    >= 4 mm^2; for plates that never split, the inscribed circle diameter. Returns (neck, inscribed)."""
+    d = ndimage.distance_transform_edt(np.pad(mask, 1)) * cell
+    top = d.max()
+    for r in np.arange(1.0, top, 1.0):
+        lab, n = ndimage.label(d > r)
+        if n > 1 and (ndimage.sum(np.ones_like(lab), lab, np.arange(1, n + 1)) * cell ** 2 >= 4.0).sum() > 1:
+            return 2 * r, 2 * top
+    return 2 * top, 2 * top
+
+
+def seam_edges(plate, tile, country, land):
+    """{(a, b): {type: edges}} for every plate pair: 'border' (both land, different country),
+    'graticule' (between plan tiles), 'coast' (land-only plate along the coast), 'corner' (rest)."""
+    out = {}
+    coast = ndimage.binary_dilation(~land, iterations=12) & land
+    for sa, sb in ((np.s_[:, :-1], np.s_[:, 1:]), (np.s_[:-1, :], np.s_[1:, :])):
+        pa, pb = plate[sa], plate[sb]
+        m = (pa != pb) & (pa > 0) & (pb > 0)
+        ca, cb, la, lb = country[sa][m], country[sb][m], land[sa][m], land[sb][m]
+        typ = np.where(la & lb & (ca != cb), 0, np.where(tile[sa][m] != tile[sb][m], 1,
+                       np.where(coast[sa][m] | coast[sb][m], 2, 3)))
+        key = np.minimum(pa[m], pb[m]).astype(np.int64) * 100000 + np.maximum(pa[m], pb[m]) * 10 + typ
+        for kk, n in zip(*np.unique(key, return_counts=True)):
+            pair = (int(kk // 100000), int(kk // 10 % 10000))
+            out.setdefault(pair, {})[("border", "graticule", "coast", "corner")[kk % 10]] = int(n)
+    return out
+
+
+def choose_anchors(g, plate, seams, allowed):
+    """seams: {(a, b): length mm}; allowed: cells where an insert may sit. Returns {plate: [(x, y)]}."""
+    ids = [int(k) for k in np.unique(plate[plate > 0])]
+    area = dict(zip(ids, ndimage.sum(plate > 0, plate, ids) * g.CELL ** 2))
+    total = {k: sum(v for p, v in seams.items() if k in p) for k in ids}
+    can = {k for k in ids if (allowed & (plate == k)).any()}
+
+    def held(k, A):
+        return sum(v for (a, b), v in seams.items() if (a == k and b in A) or (b == k and a in A))
+
+    def ok(k, A):
+        return k in A or held(k, A) >= min(ANCHOR_SEAM, 0.5 * total[k])
+    A = set()
+    while not all(ok(k, A) for k in ids):
+        free = [k for k in can if k not in A]
+        if not free:
+            break
+        A.add(max(free, key=lambda k: (sum(1 for j in ids if not ok(j, A) and ok(j, A | {k})), area[k])))
+    count = {k: 1 for k in A}
+    for k in sorted(A, key=lambda k: -area[k]):
+        if area[k] >= ANCHOR_TWO and sum(count.values()) < ANCHOR_N[1] - 2:
+            count[k] = 2
+    for k in sorted(A, key=lambda k: -area[k]):
+        if sum(count.values()) >= ANCHOR_N[0]:
+            break
+        count[k] = 2
+    pos = {}
+    for k, n in count.items():
+        sl = ndimage.find_objects((plate == k).astype(np.int8))[0]
+        m = plate[sl] == k
+        ok_ = allowed[sl] & m
+        r, c = np.nonzero(m)
+        cen = np.array([r.mean(), c.mean()])
+        if n == 1:
+            parts = [(ok_, cen)]
+        else:
+            rc = np.column_stack([r, c]) - cen
+            ax = np.linalg.eigh(np.cov(rc.T))[1][:, -1]
+            rr, cc = np.mgrid[:m.shape[0], :m.shape[1]]
+            side = ((rr - cen[0]) * ax[0] + (cc - cen[1]) * ax[1]) > 0
+            parts = []
+            for s in (side, ~side):
+                hr, hc = np.nonzero(m & s)
+                parts.append((ok_ & s, np.array([hr.mean(), hc.mean()])))
+        pos[k] = []
+        for msk, ce in parts:
+            ar, ac = np.nonzero(msk)
+            if not len(ar):
+                continue
+            i = np.argmin(np.hypot(ar - ce[0], ac - ce[1]))
+            pos[k].append((g.X0 + (ac[i] + sl[1].start + 0.5) * g.CELL, g.Y0 - (ar[i] + sl[0].start + 0.5) * g.CELL))
+    return pos, area, A
