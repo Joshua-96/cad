@@ -938,11 +938,12 @@ def plate_slice(plate, k, pad=1):
 
 def build_plate(plate, k, zc, level, level_z, paint, black):
     """Watertight mesh of plate k (+ black inlay modifier and preview decal for the polygons `black`).
-    paint: preview material per cell (0 land, 1 ocean, 2 lake)."""
+    paint: material per cell (0 land, 1 ocean, 2 lake, 3 shore = ocean, own decimation patch)."""
     sl = plate_slice(plate, k)
     region = plate[sl] == k
     v, f, (tr, tc) = region_mesh(region, zc, np.where(region, level[sl], 0), sl[0].start, sl[1].start, level_z)
     v, f, flags = simplify(v, f, paint[sl][tr, tc].astype(np.int8), TERRAIN_ERR)
+    flags[flags == 3] = 1                         # shore cells are ocean again in the output
     assert check_watertight(f), f"plate {k} not watertight"
     obj = {"v": v, "f": f, "flags": flags}
     if black is not None and not black.is_empty:
@@ -1092,7 +1093,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--black-mode", default=BLACK_MODE, choices=BLACK_MODES)
     ap.add_argument("--plates", default="", help="only mesh these plate ids (comma list, test run)")
-    ap.add_argument("--render-only", action="store_true", help="partition, lines and names, then only the "
+    ap.add_argument("--render-only", action="store_true", help="partition, lines, names, anchors, then only the "
                     "overview and top-view renders (no meshes, no exports)")
     args = ap.parse_args(argv)
     mode = args.black_mode
@@ -1135,12 +1136,6 @@ def main(argv=None):
         lines.setdefault(int(plate[r, c]), []).extend((s_, STROKE, 6) for s_ in strokes)
     log(f"lines: {sum(len(v) for v in lines.values())} centrelines, max deviation {dev:.2f} mm; "
         f"names {len(placed)}, skipped {len(skipped)}: {', '.join(skipped)}")
-    if args.render_only:
-        render_top(plate, zcell, lake, lines, {k: {"colour_ranges": colour_set(white[k], band_z)[1]} for k in ids},
-                   band_z, mode)
-        log("top-view renders written")
-        return
-
     # black: grooves go into the heights, inlays become modifiers
     zmax_black = BLACK_MAX_Z if BLACK_MAX_Z is not None else band_z[0]
     inlay, groove = {}, []
@@ -1167,9 +1162,19 @@ def main(argv=None):
     level, level_z, weld = bottom_levels(plate, link_level, anchors)
     log(f"links {len(links)}, anchors {sum(len(v) for v in anchors.values())} on {len(anchors)} plates, "
         f"bottom levels {level_z}")
+    if args.render_only:
+        info = plate_info(ids, plate, tile, tiles, white, country, land, ocean, high, names, feats, zcell, zc,
+                          lines, seams, links, anchors, area, band_z, zmax_black, {})
+        render_overview(plate, land, ocean, seams, tile, country, info, anchors, ids)
+        render_top(plate, zcell, lake, lines, info, band_z, mode)
+        log("overview and top-view renders written")
+        return
 
     # meshes
-    paint = np.where(lake, 2, np.where(ocean, 1, 0)).astype(np.int8)
+    # 3 = ocean cells touching land: their corners sit at land height (sloped coast cell). A patch of
+    # their own keeps the decimation from fanning coast vertices out over the flat ocean (long ramps).
+    shore = ocean & ndimage.binary_dilation(land, np.ones((3, 3), bool))
+    paint = np.where(lake, 2, np.where(shore, 3, np.where(ocean, 1, 0))).astype(np.int8)
     objs = {}
     for k in ids:
         if only and k not in only:
@@ -1469,12 +1474,13 @@ def render_overview(plate, land, ocean, seams, tile, country, info, anchors, ids
                 bbox=dict(fc="white" if i["set"] == "blue" else "#ffe9a8", ec="0.3", alpha=0.85))
     for k, pts in anchors.items():
         for x, y in pts:
-            ax.plot(x, y, "o", ms=11, mfc="#e8002d", mec="black", mew=1.5)
+            ax.plot(x, y, "o", ms=11, mfc="#e8002d", mec="black", mew=1.5, zorder=10)   # above the labels
     ax.plot(*outline_mm().T, "k-", lw=1)
     handles = [Line2D([], [], color=c, lw=4) for c in cols.values()] + \
         [Line2D([], [], ls="", marker="o", ms=10, mfc="#e8002d", mec="black")]
     ax.legend(handles, ["Naht: Landesgrenze", "Naht: Gradnetz", "Naht: Küste / Land (sonst)",
-                        "Naht: Ecke / Meer (sonst)", "M5-Einschmelzmutter"], loc="lower left", fontsize=11)
+                        "Naht: Ecke (gerade abgeschnitten) / Meer", "M5-Einschmelzmutter"],
+              loc="lower left", fontsize=11)
     n_ins = sum(len(v) for v in anchors.values())
     ax.set_title(f"Weltkarte: {len(ids)} Platten (gelb beschriftet = weißer Satz grün/braun/weiß/schwarz, "
                  f"sonst blau/grün/braun/schwarz), {n_ins} Einschmelzmuttern", fontsize=14)
