@@ -381,13 +381,18 @@ def raster_edges(cond, *rasters):
     return u, v, np.r_[r * Cc + c, r2 * Cc + c2], np.r_[r * Cc + c + 1, (r2 + 1) * Cc + c2], W
 
 
-def chain_edges(u, v):
-    """Split the edge graph into polylines between nodes of degree != 2, then the closed loops.
-    Returns [(node ids, index of the first edge, closed)]."""
+def chain_edges(u, v, key=None):
+    """Split the edge graph into polylines between nodes of degree != 2 (and nodes where the edge `key`
+    changes), then the closed loops. Returns [(node ids, index of the first edge, closed)]."""
     adj = {}
     for i, (a, b) in enumerate(zip(u.tolist(), v.tolist())):
         adj.setdefault(a, []).append((b, i))
         adj.setdefault(b, []).append((a, i))
+    if key is not None:                     # a key change splits the node: two dead ends
+        key = np.asarray(key).tolist()
+        for a, nb in list(adj.items()):
+            if len(nb) == 2 and key[nb[0][1]] != key[nb[1][1]]:
+                adj[a] = nb + [(-1, -1)]
     used = [False] * len(u)
 
     def walk(a, b, i):
@@ -407,7 +412,7 @@ def chain_edges(u, v):
     out = []
     for a, nb in adj.items():
         if len(nb) != 2:
-            out.extend(walk(a, b, i) for b, i in nb if not used[i])
+            out.extend(walk(a, b, i) for b, i in nb if i >= 0 and not used[i])
     for i in range(len(u)):
         if not used[i]:
             out.append(walk(int(u[i]), int(v[i]), i))
@@ -439,7 +444,9 @@ def vector_lines(cond, rasters, owner, width_of, kind_of):
     own = np.pad(owner, 1).ravel()
     width, kind = width_of(ca, cb), kind_of(ca, cb)
     lines, dev = {}, 0.0
-    for nodes, i, closed in chain_edges(u, v):
+    oa, ob = own[ca], own[cb]
+    key = (np.minimum(oa, ob).astype(np.int64) * 100000 + np.maximum(oa, ob)) * 10 + kind
+    for nodes, i, closed in chain_edges(u, v, key):
         nodes = np.asarray(nodes)
         xy = np.column_stack([X0 + (nodes % W - 1) * CELL, Y0 - (nodes // W - 1) * CELL])
         p = smooth_chain(xy, closed)

@@ -3,7 +3,8 @@ layer ranges (blue set: blue / green / brown, white set: green / brown / white),
 lettering as decals. Plates are pulled apart a little (explode gap) so the seams show; tree entries are
 "Pkk <name> - <colour>".
 
-python preview_world_map.py [--tag _groove] [--explode 0.015]   (needs exports/plates<tag>.npz from world_map.py)
+python preview_world_map.py [--tag _groove] [--explode 0.015] [--plates 9,10]
+(needs exports/plates<tag>.npz from world_map.py)
 """
 import argparse
 import json
@@ -25,12 +26,14 @@ def main(argv=None):
     ap.add_argument("--tag", default="", help="output tag of world_map.py (e.g. _groove)")
     ap.add_argument("--explode", type=float, default=0.015,
                     help="shift each plate by this fraction of its centre's distance from the map centre")
+    ap.add_argument("--plates", default="", help="only these plate ids (comma list); shown as Weltkarte_P9_10")
     args = ap.parse_args(argv)
+    only = {s for s in args.plates.split(",") if s}
     data = np.load(os.path.join(OUT, f"plates{args.tag}.npz"))
     meta = json.loads(str(data["meta"]))
     items, decal_v, decal_f = [], [], []
     for key, info in sorted(meta["plates"].items(), key=lambda kv: int(kv[0])):
-        if f"P{key}_v" not in data:
+        if f"P{key}_v" not in data or (only and key not in only):
             continue
         v, f, flags = data[f"P{key}_v"], data[f"P{key}_f"], data[f"P{key}_flags"]
         shift = np.float32([*(v[:, :2].min(0) + v[:, :2].max(0)) / 2 * args.explode, 0])
@@ -50,7 +53,8 @@ def main(argv=None):
             decal_v.append(data[f"P{key}_dv"] + shift + np.float32([0, 0, DECAL_LIFT]))
     if decal_v:
         items.append(("Linien und Schrift", np.vstack(decal_v), np.vstack(decal_f), COLOURS["black"]))
-    show_mesh(items, name=f"Weltkarte{args.tag}", smooth=True)
+    suffix = "_P" + "_".join(sorted(only, key=int)) if only else ""
+    show_mesh(items, name=f"Weltkarte{args.tag}{suffix}", smooth=True)
 
 
 if __name__ == "__main__":
