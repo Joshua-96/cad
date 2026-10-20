@@ -71,6 +71,7 @@ BORDER_W = 1.0          # black border line width
 BORDER_CELLS = max(1, round(BORDER_W / 2 / CELL))   # cells on each side of a border
 MICRO_STATE = 8.0       # mm^2: smaller countries (San Marino, Vatican, Luxembourg, Brunei...) get no border ring
 GRAT_ISLAND = 4.0       # mm^2: graticule lines cross islets up to this size (no dashes); larger land stops them
+GRAT_MIN_LEN = 6.0      # mm: shorter graticule pieces (between islands, along a coast) are left out
 GAP_CELLS = max(1, round(0.5 / CELL))               # 0.5 mm: lake outline, river width, label clearance
 FLAT_ERR = 0.002        # mesh simplification: max deviation on flat faces (bottoms, ocean)
 TERRAIN_ERR = 0.02      # ... on the relief (well below one 0.08 mm layer)
@@ -861,7 +862,11 @@ def plate_lines(plate, country, lakes, lon, lat):
 
     def width(a, b):
         return np.where(kind(a, b) == 3, GAP_CELLS * CELL, BORDER_W)
-    return vector_lines(cond, (plate, country, lakes, grat, wet, grat_wet), plate, width, kind)
+    lines, dev = vector_lines(cond, (plate, country, lakes, grat, wet, grat_wet), plate, width, kind)
+    for k, items in lines.items():                    # no graticule dashes between skerries / along coasts
+        lines[k] = [it for it in items if it[2] != 5
+                    or np.hypot(*np.diff(it[0], axis=0).T).sum() >= GRAT_MIN_LEN]
+    return lines, dev
 
 
 # --- main ------------------------------------------------------------------------
