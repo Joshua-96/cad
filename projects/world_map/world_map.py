@@ -1467,6 +1467,9 @@ def render_overview(plate, land, ocean, seams, tile, country, info, anchors, ids
         i = info[k]
         r, c = np.nonzero(plate[::4, ::4] == k)
         x, y = X0 + (c.mean() * 4 + 2) * CELL, Y0 - (r.mean() * 4 + 2) * CELL
+        for ax_, ay_ in anchors.get(k, []):       # keep the label off the insert marker
+            if abs(ax_ - x) < 25 and abs(ay_ - y) < 14:
+                y = ay_ + 16 if ay_ + 16 + 10 < r.min() * -4 * CELL + Y0 else ay_ - 16
         txt = f"P{k:02d} {'WEISS' if i['set'] == 'white' else 'blau'}\n{i['size_mm'][0]:.0f}x{i['size_mm'][1]:.0f}"
         txt += f" ({i['rotation_deg']:.0f}°)" if abs(i["rotation_deg"]) > 0.5 else ""
         txt += f"\n{i['seam_type']}"
@@ -1480,7 +1483,7 @@ def render_overview(plate, land, ocean, seams, tile, country, info, anchors, ids
         [Line2D([], [], ls="", marker="o", ms=10, mfc="#e8002d", mec="black")]
     ax.legend(handles, ["Naht: Landesgrenze", "Naht: Gradnetz", "Naht: Küste / Land (sonst)",
                         "Naht: Ecke (gerade abgeschnitten) / Meer", "M5-Einschmelzmutter"],
-              loc="lower left", fontsize=11)
+              loc="upper left", fontsize=11)
     n_ins = sum(len(v) for v in anchors.values())
     ax.set_title(f"Weltkarte: {len(ids)} Platten (gelb beschriftet = weißer Satz grün/braun/weiß/schwarz, "
                  f"sonst blau/grün/braun/schwarz), {n_ins} Einschmelzmuttern", fontsize=14)
