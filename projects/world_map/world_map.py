@@ -1,22 +1,33 @@
-"""Multicolour relief world map, McBryde-Thomas flat-polar quartic, printed in two jobs.
+"""Multicolour relief world map, McBryde-Thomas flat-polar quartic, printed as combined land+ocean plates.
 
-Land pieces (job 1): 3 height bands as layer ranges (AMS 1-3). Countries that do not fit the bed are
-cut along admin-1 borders (states / oblasts); every seam between pieces sits inside a black line.
-Underside: pockets for printed connector links with two square alignment pins across every seam.
+Plates (world_map_plates.py): the map is cut along the graticule (5 x 2.5 deg) into ~bed-sized plates,
+small country pieces follow their border, islands are printed with the ocean around them. Every seam
+sits inside a black line. Per plate at most 4 AMS colours as layer ranges + black:
+  blue plates  : blue (ocean, z <= OCEAN_T), green (lowland), brown (everything higher), black
+  white plates : green, brown, white (> BAND_ELEV[1]), black -- high-mountain plates without any ocean
+Ocean OCEAN_T thick, land at sea level BASE (a few layers above the ocean), relief on top; 0.2 mm layers
+up to Z_SPLIT (below every top surface and inlay), LAYER above.
 
-Top inlay (AMS 4, only the upper 0.6 mm, so the base below Z_SPLIT prints in one colour with 0.2 mm
-layers): country borders and cut lines, lake outlines and country names (German, or ISO code if the
-name does not fit) in a single-stroke font, one extrusion line wide, as vector modifiers. Lakes are
-flat, recessed areas at lake level to paint blue; big rivers are grooves. Flat faces and gentle relief
-are decimated (VTK) so the 0.25 mm raster stays printable.
+Underside: pockets for printed connector links with two square alignment pins across every seam, a
+WELD_CHAMFER 45 deg groove along every seam (both plates, interrupted at the links) to weld plates from
+below, and blind holes for M5 heat-set inserts on a few anchor plates (flat underside, no bosses).
 
-Ocean plates (job 2): flat blue plates in the projection outline, cut along the 30 deg graticule;
-graticule and outline as black top inlay (only the last layers change colour).
+Black (BLACK_MODE): "inlay" vector modifiers in the top INLAY_DEPTH (not below Z_SPLIT); "groove"
+engraved GROOVE_W x GROOVE_DEPTH, no black filament; "hybrid" inlay up to BLACK_MAX_Z, grooves above;
+"overlay" nothing in the mesh (black printed as a separate pass from the exported centrelines).
+Lines: plate seams, country borders, lake outlines, map outline, ocean graticule, country names
+(German, or ISO code) in a single-stroke font. Lakes are flat recesses to paint, big rivers grooves.
+Elevation per cell (PEAK_MODE): "mean" bilinear, "max" keeps summits (max of the DEM samples in a cell,
+widened to printable cones). Flat faces and gentle relief are decimated (VTK).
 
-Outputs in exports/: pieces.npz (meshes, modifiers, preview face flags), bands.json.
+Outputs in exports/: plates.npz (meshes, modifiers, centrelines, rasters), plates.json, plates_mounts.csv
+/ .dxf (insert positions), renders/plates_overview.png. The old pieces.npz / bands.json / names.npz of the
+separate land / ocean layout are left alone (world_map_3mf.py still reads them).
 """
+import argparse
 import json
 import os
+import time
 
 import numpy as np
 import shapely
@@ -29,43 +40,52 @@ from shapely.affinity import translate
 from shapely.geometry import MultiLineString
 from vtk.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray, vtk_to_numpy
 
+import world_map_plates as WP
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(HERE, "data")
 OUT = os.path.join(HERE, "exports")
+RENDERS = os.path.join(HERE, "renders")
 
 # --- parameters (mm) -------------------------------------------------------
 WIDTH = 1200.0          # map width (equator, 180W..180E)
 CELL = 0.25             # raster resolution
 DEM = "etopo_3min.nc"   # ETOPO1, every 3rd sample (0.05 deg ~ 0.17 mm at the equator)
 LAT_MIN = -60.0         # cut off Antarctica
-BASE = 3.0              # land thickness at sea level (offset for stiffness), relief on top is linear
+OCEAN_T = 6.0           # ocean thickness: M5 heat-set insert (4 mm + 0.5) anywhere with 1.5 mm skin
+BASE = 7.2              # land at sea level: 15 x 0.08 mm layers above the ocean, relief on top is linear
 RELIEF = 12.0           # extra height at 8800 m
 E_MAX = 8800.0
 FIRST_LAYER = 0.2
-COARSE_LAYER = 0.2      # flat base up to Z_SPLIT: thick layers (fast, single colour)
-Z_SPLIT = 2.2           # = FIRST_LAYER + 10 * COARSE_LAYER, below every top surface minus inlay
-LAYER = 0.08            # relief above Z_SPLIT
-BAND_ELEV = [300.0, 3500.0]   # m: lowland | hills+mountains | high mountains
+COARSE_LAYER = 0.28     # flat base up to Z_SPLIT: thick layers (fast, single colour; 0.4 nozzle max ~0.3)
+Z_SPLIT = round(FIRST_LAYER + 19 * COARSE_LAYER, 3)   # 5.52 = OCEAN_T - 6 fine layers: below every top
+LAYER = 0.08            # surface minus its skin / inlay / groove; OCEAN_T and BASE on fine layer boundaries
+MID_LAYER = 0.12        # above MID_ELEV only mountain flanks are exposed: 0.12 mm layers (None: off)
+MID_ELEV = 1500.0       # m
+BAND_ELEV = [300.0, 4000.0]   # m: lowland | hills+mountains | high mountains (white plates only)
+PEAK_MODE = "max"       # "max": summits kept (max DEM sample per cell, widened to cones), "mean": bilinear
+PEAK_TOP = 0.5          # mm: radius of the flat summit top (>= 1 mm across, printable with a 0.4 nozzle)
+PEAK_SLOPE = 2.0        # mm of height per mm: flank of the summit cone (~63 deg) down into the terrain
+PEAK_MIN = 100.0        # m: a cell maximum this far above the bilinear value counts as a summit
 BORDER_W = 1.0          # black border line width
 BORDER_CELLS = max(1, round(BORDER_W / 2 / CELL))   # cells on each side of a border
 GAP_CELLS = max(1, round(0.5 / CELL))               # 0.5 mm: lake outline, river width, label clearance
 FLAT_ERR = 0.002        # mesh simplification: max deviation on flat faces (bottoms, ocean)
 TERRAIN_ERR = 0.02      # ... on the relief (well below one 0.08 mm layer)
-MAX_PIECE = 235.0       # max piece bbox edge (P2S bed 256)
-MIN_ISLAND = 4.0        # mm^2, drop specks smaller than this
-MERGE_AREA = 60.0 ** 2  # land pieces smaller than this (mm^2) get merged into a neighbour if it fits
-
-OCEAN_T = 1.6           # ocean plate thickness
-LINE_DEPTH = 0.4        # black graticule inlay depth on ocean plates
-GRATICULE = 30.0        # deg
+GRATICULE = 30.0        # deg, black lines on the ocean (seams are black anyway)
 
 # water and lettering
 LAKE_RECESS = 0.4       # lake surface below its shore level (flat, to paint)
 LAKE_MIN_AREA = 3.0     # mm^2
 RIVER_DEPTH = 0.5       # groove depth
 RIVER_MAX_RANK = 4      # Natural Earth scalerank <= this
-INLAY_DEPTH = 0.6       # black names / lake outlines: top 0.6 mm only
+INLAY_DEPTH = 0.6       # black inlay: top 0.6 mm, but not below Z_SPLIT (ocean: 0.4 mm)
 STROKE = 0.45           # lettering: single-stroke font, one extrusion line wide
+BLACK_MODE = "inlay"    # "inlay" | "groove" | "hybrid" | "overlay" (see module docstring)
+GROOVE_W = 0.5          # engraved line width (2 cells)
+GROOVE_DEPTH = 0.4
+BLACK_MAX_Z = None      # hybrid: inlay where the surface is <= this (None: top of the lowland band)
+LINE_KINDS = {1: "seam", 2: "border", 3: "lake", 4: "outline", 5: "graticule", 6: "text"}
 CONDENSE = 0.78         # horizontal scale of the (wide) Hershey letters
 NAME_CAPS = (7.0, 6.0, 5.0, 4.0, 3.5, 3.0)   # cap heights (mm), largest that fits wins
 CODE_CAPS = (5.0, 4.0, 3.5, 3.0)             # ISO alpha-3, then alpha-2 (codes may cross river grooves)
@@ -76,7 +96,14 @@ STEEP_COST = 0.5        # mm of extra distance per % steep cells under a label
 
 # connector link across seams (underside): pocket 17 x 6.5, square pin holes 3.5 x 3.5 at 3.0..6.5 mm
 # from the seam (world_map_link.py)
-LEVEL_Z = [0.0, 1.1, 2.3]     # bottom of: solid, link pocket, pin hole
+POCKET_Z, PIN_Z = 1.1, 2.3              # bottom of link pocket, pin hole
+WELD_CHAMFER = 1.0      # mm, 45 deg V groove under every seam (both plates) for welding; 0: off
+WELD_GAP = 1.0          # mm: the groove stops this far from a link pocket
+INSERT_D = 6.2          # M5 heat-set insert (4 mm long, outer ~7 mm): hole diameter
+INSERT_DEPTH = 4.5      # blind hole from the flat underside (insert + 0.5 mm for the screw tip)
+INSERT_OD = 7.0         # insert outer diameter (unconfirmed): keep-out for lines / grooves above
+PANEL_T = 12.0          # back panel the M5x16 ISO 7046 screws pass through (see report)
+NL = 16                 # max number of bottom levels (vertex key multiplier in region_mesh)
 POCKET_HALF_L = round(8.5 / CELL)       # cells each side of the seam edge
 POCKET_ROWS = round(6.5 / CELL)         # rows across the seam
 HOLE = (round(3.0 / CELL), round(6.5 / CELL))   # hole spans cells e+HOLE[0] .. e+HOLE[1]-1 (and mirrored)
@@ -113,11 +140,27 @@ def elev_to_z(e):
     return BASE + RELIEF * np.clip(e, 0, None) / E_MAX
 
 
+Z_MID = None if MID_LAYER is None else round(Z_SPLIT + np.ceil((elev_to_z(MID_ELEV) - Z_SPLIT) / LAYER) * LAYER, 3)
+# (z_from, layer height) for Bambu layer_config_ranges
+LAYER_RANGES = [(0.0, FIRST_LAYER), (FIRST_LAYER, COARSE_LAYER), (Z_SPLIT, LAYER)] + \
+    ([] if Z_MID is None else [(Z_MID, MID_LAYER)])
+
+
+def layer_tops(zmax, ranges=None):
+    """Upper z of every layer up to zmax for a layer plan [(z_from, height)]."""
+    ranges = LAYER_RANGES if ranges is None else ranges
+    tops, z = [], 0.0
+    while z < zmax - 1e-6:
+        h = [hh for z0, hh in ranges if z0 <= z + 1e-6][-1]
+        z = round(z + h, 4)
+        tops.append(z)
+    return np.array(tops)
+
+
 def snap_layer(z):
-    """Nearest layer boundary: 0.2 mm layers up to Z_SPLIT, LAYER above."""
-    if z <= Z_SPLIT:
-        return round(FIRST_LAYER + round((z - FIRST_LAYER) / COARSE_LAYER) * COARSE_LAYER, 3)
-    return round(Z_SPLIT + round((z - Z_SPLIT) / LAYER) * LAYER, 3)
+    """Nearest layer boundary of LAYER_RANGES."""
+    t = layer_tops(z + 1.0)
+    return float(t[np.argmin(np.abs(t - z))])
 
 
 # --- raster grid -------------------------------------------------------------
@@ -198,14 +241,45 @@ def build_rasters():
     f.close()
     ri = (lat - dlat[0]) / (dlat[1] - dlat[0])
     ci = (np.clip(lon, -180, 180) - dlon[0]) / (dlon[1] - dlon[0])
-    elev = ndimage.map_coordinates(dem, [ri, ci], order=1, mode="nearest")
+    elev_mean = ndimage.map_coordinates(dem, [ri, ci], order=1, mode="nearest")
+    elev = peak_elevation(dem, dlat, dlon, elev_mean) if PEAK_MODE == "max" else elev_mean
 
     feats = load_features("ne_50m_admin_0_countries.geojson")
     country = rasterize(list(enumerate(feats, start=1)))
     country[~inside] = 0
     names = ["ocean"] + [ft["properties"]["NAME"] for ft in feats]
     a3 = [""] + [ft["properties"]["ADM0_A3"] for ft in feats]
-    return country, elev, names, a3, inside, lon, lat, feats
+    return country, elev, elev_mean, names, a3, inside, lon, lat, feats
+
+
+def peak_elevation(dem, dlat, dlon, elev_mean):
+    """Summit-preserving elevation: the maximum of the DEM samples in each cell where it stands more than
+    PEAK_MIN above the bilinear value and is the highest point within PEAK_TOP + 1 cell, widened to a
+    cone (flat top PEAK_TOP radius, flanks PEAK_SLOPE) and merged with the bilinear terrain by max."""
+    _, y = mbt_forward(np.zeros(len(dlat)), dlat)
+    x180, _ = mbt_forward(np.full(len(dlat), 180.0), dlat)
+    row = np.floor((Y0 - y * SCALE) / CELL).astype(np.int64)
+    col = np.floor(((x180 * SCALE)[:, None] * (dlon / 180.0)[None, :] - X0) / CELL).astype(np.int64)
+    rows = np.broadcast_to(row[:, None], col.shape)
+    ok = (rows >= 0) & (rows < NR) & (col >= 0) & (col < NC)
+    emax = np.full(NR * NC, -1e9, np.float32)
+    np.maximum.at(emax, rows[ok] * NC + col[ok], dem[ok].astype(np.float32))
+    emax = np.maximum(emax.reshape(NR, NC), elev_mean)
+    rt = int(round(PEAK_TOP / CELL))
+    disc = np.hypot(*np.mgrid[-rt - 1:rt + 2, -rt - 1:rt + 2]) <= rt + 1
+    peak = (emax - elev_mean > PEAK_MIN) & (emax >= ndimage.maximum_filter(emax, footprint=disc))
+    cone = np.where(peak, emax, -1e9).astype(np.float32)
+    top = np.hypot(*np.mgrid[-rt:rt + 1, -rt:rt + 1]) <= rt + 0.01
+    cone = ndimage.maximum_filter(cone, footprint=top)
+    step = PEAK_SLOPE * CELL * E_MAX / RELIEF        # m per cell
+    cross = np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], bool)
+    for i in range(int(np.ceil((emax - elev_mean).max() / step)) + 1):
+        if i % 2:          # alternate 3x3 square (diagonal step sqrt 2) and cross: octagonal cone
+            nxt = ndimage.maximum_filter(cone, size=3) - step * np.sqrt(2)
+        else:
+            nxt = ndimage.maximum_filter(cone, footprint=cross) - step
+        cone = np.maximum(cone, nxt)
+    return np.maximum(elev_mean, cone)
 
 
 def water_rasters(land):
@@ -233,7 +307,7 @@ def water_rasters(land):
 
 def cell_heights(land, elev, lakes, rivers):
     """Per-cell z plus lowered cells: lakes flat at shore level - recess, rivers as groove."""
-    z = np.where(land, elev_to_z(elev), 0.0)
+    z = np.where(land, elev_to_z(elev), OCEAN_T)
     low = np.full(z.shape, np.inf)
     for lid in np.unique(lakes[lakes > 0]):
         m = lakes == lid
@@ -245,12 +319,7 @@ def cell_heights(land, elev, lakes, rivers):
     return z, low
 
 
-# --- pieces ------------------------------------------------------------------
-def bbox_fits(rows, cols):
-    return ((cols.max() - cols.min() + 1) * CELL <= MAX_PIECE
-            and (rows.max() - rows.min() + 1) * CELL <= MAX_PIECE)
-
-
+# --- plates ------------------------------------------------------------------
 def _adjacency(lab):
     adj = {}
     for a, b in ((lab[:, :-1], lab[:, 1:]), (lab[:-1, :], lab[1:, :])):
@@ -261,138 +330,23 @@ def _adjacency(lab):
     return adj
 
 
-def merge_regions(lab, max_area=np.inf):
-    """Greedy: merge the smallest region (< max_area) into the neighbour giving the smallest
-    union bbox that still fits the bed. Works in place on a label raster (0 = background)."""
-    while True:
-        ids = np.unique(lab[lab > 0])
-        objs = ndimage.find_objects(lab)
-        bb = {i: objs[i - 1] for i in ids}
-        area = dict(zip(ids, ndimage.sum(lab > 0, lab, ids)))
-        adj = _adjacency(lab)
-        merged = False
-        for i in sorted(ids, key=lambda k: area[k]):
-            if area[i] * CELL * CELL >= max_area:
-                break
-            best = None
-            for j in adj.get(i, ()):
-                s1, s2 = bb[i], bb[j]
-                w = (max(s1[1].stop, s2[1].stop) - min(s1[1].start, s2[1].start)) * CELL
-                h = (max(s1[0].stop, s2[0].stop) - min(s1[0].start, s2[0].start)) * CELL
-                if w <= MAX_PIECE and h <= MAX_PIECE and (best is None or w * h < best[0]):
-                    best = (w * h, j)
-            if best:
-                sl = tuple(slice(min(a.start, b.start), max(a.stop, b.stop)) for a, b in zip(bb[i], bb[best[1]]))
-                sub = lab[sl]
-                sub[sub == i] = best[1]
-                merged = True
-                break
-        if not merged:
-            return lab
+def grid_proj(lo, la):
+    x, y = mbt_forward(np.asarray(lo, float), np.asarray(la, float))
+    return x * SCALE, y * SCALE
 
 
-def grid_split(mask, rows, cols):
-    """Fallback for single regions larger than the bed: straight cuts (they get a black line too)."""
-    out = np.zeros(len(rows), dtype=int)
-    kx = int(np.ceil((cols.max() - cols.min() + 1) * CELL / MAX_PIECE))
-    ky = int(np.ceil((rows.max() - rows.min() + 1) * CELL / MAX_PIECE))
-    ce = np.linspace(cols.min(), cols.max() + 1, kx + 1)
-    re = np.linspace(rows.min(), rows.max() + 1, ky + 1)
-    out = (np.searchsorted(re, rows, side="right") - 1) * kx + np.searchsorted(ce, cols, side="right") - 1
-    return out
+GRID = WP.Grid(grid_proj, to_px, X0, Y0, CELL, NR, NC)
 
 
-def split_by_admin1(comp, adm1):
-    """comp: bool mask of one landmass too big for the bed. Returns label raster of chunks."""
-    lab = np.where(comp, adm1, 0)
-    # cells the admin-1 polygons missed (coastline mismatch) -> nearest province
-    miss = comp & (lab == 0)
-    if miss.any():
-        _, (ir, ic) = ndimage.distance_transform_edt(lab == 0, return_indices=True)
-        lab[miss] = lab[ir[miss], ic[miss]]
-    # relabel compactly, split provinces into connected parts, split oversized provinces by grid
-    out = np.zeros_like(lab)
-    nxt = 1
-    for pid in np.unique(lab[comp]):
-        parts, n = ndimage.label(lab == pid, structure=np.ones((3, 3)))
-        for k in range(1, n + 1):
-            rows, cols = np.nonzero(parts == k)
-            if bbox_fits(rows, cols):
-                out[rows, cols] = nxt
-                nxt += 1
-            else:
-                g = grid_split(None, rows, cols)
-                for gi in np.unique(g):
-                    out[rows[g == gi], cols[g == gi]] = nxt
-                    nxt += 1
-    return merge_regions(out)
-
-
-def make_pieces(country, a3):
-    land = country > 0
-    lab, n = ndimage.label(land)
-    sizes = ndimage.sum(land, lab, np.arange(1, n + 1)) * CELL * CELL
-    land &= np.isin(lab, np.nonzero(sizes >= MIN_ISLAND)[0] + 1)
-    country = np.where(land, country, 0)
-
-    piece = np.zeros_like(country)
-    nxt = 1
-    adm1 = None
-    cut_countries = []
-    for cid in np.unique(country[land]):
-        mask = country == cid
-        rows, cols = np.nonzero(mask)
-        if bbox_fits(rows, cols):
-            piece[mask] = nxt
-            nxt += 1
-            continue
-        # landmasses: small ones are grouped, big ones cut along admin-1 borders
-        comps, ncomp = ndimage.label(mask, structure=np.ones((3, 3)))
-        units = []                              # (rows, cols)
-        for k in range(1, ncomp + 1):
-            r, c = np.nonzero(comps == k)
-            if bbox_fits(r, c):
-                units.append((r, c))
-                continue
-            if adm1 is None:
-                adm1 = _admin1_raster(a3, country, land)
-            cut_countries.append(a3[cid])
-            sl = ndimage.find_objects((comps == k).astype(int))[0]
-            chunks = split_by_admin1(comps[sl] == k, adm1[sl])
-            for ch in np.unique(chunks[chunks > 0]):
-                cr, cc = np.nonzero(chunks == ch)
-                units.append((cr + sl[0].start, cc + sl[1].start))
-        groups = []                             # [rmin, rmax, cmin, cmax, [units]]
-        for r, c in sorted(units, key=lambda u: -len(u[0])):
-            for g in groups:
-                nb = [min(g[0], r.min()), max(g[1], r.max()), min(g[2], c.min()), max(g[3], c.max())]
-                if (nb[1] - nb[0] + 1) * CELL <= MAX_PIECE and (nb[3] - nb[2] + 1) * CELL <= MAX_PIECE:
-                    g[:4] = nb
-                    g[4].append((r, c))
-                    break
-            else:
-                groups.append([r.min(), r.max(), c.min(), c.max(), [(r, c)]])
-        for g in groups:
-            for r, c in g[4]:
-                piece[r, c] = nxt
-            nxt += 1
-    merge_regions(piece, MERGE_AREA)
-    # compact ids
-    ids = np.unique(piece[piece > 0])
-    lut = np.zeros(piece.max() + 1, dtype=np.int32)
-    lut[ids] = np.arange(1, len(ids) + 1)
-    return country, lut[piece], sorted(set(cut_countries))
-
-
-def _admin1_raster(a3, country, land):
-    feats = load_features("ne_10m_admin_1_states_provinces.geojson")
-    big = set()
-    for cid in np.unique(country[land]):
-        rows, cols = np.nonzero(country == cid)
-        if not bbox_fits(rows, cols):
-            big.add(a3[cid])
-    sel = [ft for ft in feats if ft["properties"].get("adm0_a3") in big]
-    return rasterize(list(enumerate(sel, start=1)))
+def seam_length(lab):
+    """Length (mm) of all edges between two different labels > 0, measured along the smoothed line."""
+    u, v, _, _, W = raster_edges(lambda a, b: (a != b) & (a > 0) & (b > 0), lab)
+    total = 0.0
+    for nodes, _, closed in chain_edges(u, v):
+        nodes = np.asarray(nodes)
+        xy = np.column_stack([X0 + (nodes % W - 1) * CELL, Y0 - (nodes // W - 1) * CELL])
+        total += shapely.LineString(smooth_chain(xy, closed)).length
+    return total
 
 
 # --- borders, connectors ------------------------------------------------------
@@ -472,14 +426,14 @@ def smooth_chain(xy, closed):
     return p
 
 
-def vector_lines(cond, rasters, owner, width_of):
-    """Black line network along raster cell edges as smoothed vector lines, buffered to their width.
-    owner: region raster, each line belongs to the regions on both sides; width_of(cells a, cells b)
-    -> line width per edge (constant along a chain: every label change on a side starts a new chain).
-    Returns {region id: polygons}, max deviation of a line from its raster edges (mm)."""
+def vector_lines(cond, rasters, owner, width_of, kind_of):
+    """Black line network along raster cell edges as smoothed vector centrelines.
+    owner: region raster, each line belongs to the regions on both sides; width_of / kind_of(cells a,
+    cells b) -> line width / LINE_KINDS key per edge (constant along a chain: every label change on a
+    side starts a new chain). Returns {region id: [(xy, width, kind)]}, max deviation from the raster (mm)."""
     u, v, ca, cb, W = raster_edges(cond, *rasters)
     own = np.pad(owner, 1).ravel()
-    width = width_of(ca, cb)
+    width, kind = width_of(ca, cb), kind_of(ca, cb)
     lines, dev = {}, 0.0
     for nodes, i, closed in chain_edges(u, v):
         nodes = np.asarray(nodes)
@@ -487,9 +441,16 @@ def vector_lines(cond, rasters, owner, width_of):
         p = smooth_chain(xy, closed)
         dev = max(dev, shapely.hausdorff_distance(shapely.LineString(xy), shapely.LineString(p)))
         for o in {int(own[ca[i]]), int(own[cb[i]])} - {0}:
-            lines.setdefault(o, {}).setdefault(float(width[i]), []).append(p)
-    return {o: shapely.union_all([MultiLineString(ls).buffer(w / 2, quad_segs=3) for w, ls in by_w.items()])
-            for o, by_w in lines.items()}, dev
+            lines.setdefault(o, []).append((p, float(width[i]), int(kind[i])))
+    return lines, dev
+
+
+def buffer_lines(items):
+    """Centreline items [(xy, width, kind)] -> one (multi)polygon of the black area."""
+    by_w = {}
+    for xy, w, _ in items:
+        by_w.setdefault(w, []).append(xy)
+    return shapely.union_all([MultiLineString(ls).buffer(w / 2, quad_segs=3) for w, ls in by_w.items()])
 
 
 def _rows(r, n):
@@ -571,12 +532,13 @@ QUAD = [(slice(0, -1), slice(0, -1)), (slice(0, -1), slice(1, None)),
 
 
 def corner_heights(land, z, low):
-    """Corner = mean of the adjacent land cells, but never above an adjacent lowered (lake/river) cell."""
+    """Corner = mean of the adjacent land cells (ocean: OCEAN_T), but never above an adjacent lowered
+    (lake / river / groove) cell."""
     pz = np.pad(z, 1)
     pl = np.pad(land, 1).astype(float)
-    zs = sum(pz[q] for q in QUAD)
+    zs = sum(pz[q] * pl[q] for q in QUAD)
     ns = sum(pl[q] for q in QUAD)
-    zc = np.where(ns > 0, zs / np.maximum(ns, 1), BASE)
+    zc = np.where(ns > 0, zs / np.maximum(ns, 1), OCEAN_T)
     pw = np.pad(low, 1, constant_values=np.inf)
     lowc = np.min([pw[q] for q in QUAD], axis=0)
     return np.minimum(zc, lowc).astype(np.float32)   # (NR+1, NC+1)
@@ -611,9 +573,9 @@ def _line_strokes(text):
 
 
 def text_shape(text, cap):
-    """Lettering as a polygon (mm, strokes buffered to STROKE width) and its occupancy raster.
-    Returns (geom, bitmap); geom is in a local frame whose bitmap pixel (0, 0) has its NW corner at
-    (geom.bounds minx, maxy)."""
+    """Lettering as a polygon (mm, strokes buffered to STROKE width), its occupancy raster and the stroke
+    centrelines. Returns (geom, bitmap, strokes); geom / strokes are in a local frame whose bitmap pixel
+    (0, 0) has its NW corner at (geom.bounds minx, maxy)."""
     k = cap / _CAP
     strokes = []
     for i, t in enumerate(text.split("\n")):
@@ -628,7 +590,7 @@ def text_shape(text, cap):
         for j, ring in enumerate([poly.exterior, *poly.interiors]):
             xy = np.asarray(ring.coords)
             d.polygon([((x - minx) / CELL, (maxy - y) / CELL) for x, y in xy], fill=0 if j else 1, outline=1)
-    return geom, np.array(img, bool)
+    return geom, np.array(img, bool), [np.asarray(s_, float) for s_ in strokes]
 
 
 def _two_lines(name):
@@ -671,7 +633,7 @@ def place_names(country, feats, free, free_code, steep):
             prow, pc = prow0 - sl[0].start, pc0 - sl[1].start
             if (t, cap) not in cache:
                 cache[t, cap] = text_shape(t, cap)
-            geom, bm = cache[t, cap]
+            geom, bm, strokes = cache[t, cap]
             h, w = bm.shape                    # the free masks already keep a gap to lines and coast
             if h > sub.shape[0] or w > sub.shape[1]:
                 continue
@@ -684,7 +646,8 @@ def place_names(country, feats, free, free_code, steep):
             r0, c0 = rr[k] + sl[0].start, cc[k] + sl[1].start
             text[r0:r0 + h, c0:c0 + w] |= bm
             minx, _, _, maxy = geom.bounds
-            shapes.append(((r0 + h // 2, c0 + w // 2), translate(geom, X0 + c0 * CELL - minx, Y0 - r0 * CELL - maxy)))
+            off = np.array([X0 + c0 * CELL - minx, Y0 - r0 * CELL - maxy])
+            shapes.append(((r0 + h // 2, c0 + w // 2), translate(geom, *off), [s_ + off for s_ in strokes]))
             placed.append((t.replace("\n", " "), cap))
             break
         else:
@@ -692,9 +655,10 @@ def place_names(country, feats, free, free_code, steep):
     return text, shapes, placed, skipped
 
 
-def prism_mesh(geoms, ztop, depth):
-    """Closed prisms over the union of `geoms` (modifier): from `depth` below the surface to 1 mm above.
-    ztop: corner height raster (outlines densified so the bottom follows the relief) or a constant.
+def prism_mesh(geoms, ztop, depth, floor=0.0):
+    """Closed prisms over the union of `geoms` (modifier): from `depth` below the surface (but not below
+    `floor`) to 1 mm above. ztop: corner height raster (outlines densified so the bottom follows the
+    relief) or a constant.
     Returns (verts, faces) and the covered surface lifted 0.03 mm as black preview decal."""
     vs, fs, dv, df, n, nd = [], [], [], [], 0, 0
     # shrinking by 0.1 um splits rings that touch in one point (walls there would not be manifold)
@@ -716,7 +680,7 @@ def prism_mesh(geoms, ztop, depth):
             zs = np.full(m, float(ztop))
         else:
             zs = ndimage.map_coordinates(ztop, [(Y0 - pts[:, 1]) / CELL, (pts[:, 0] - X0) / CELL], order=1)
-        vs.append(np.vstack([np.column_stack([pts, zs + 1.0]), np.column_stack([pts, zs - depth])]))
+        vs.append(np.vstack([np.column_stack([pts, zs + 1.0]), np.column_stack([pts, np.maximum(zs - depth, floor)])]))
         # walls along the outline of the triangulation itself (edges without a reverse twin)
         e = np.vstack([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]]).astype(np.int64)
         k = e[:, 0] * m + e[:, 1]
@@ -738,13 +702,15 @@ NW, NE, SW, SE = 0, 1, 2, 3
 WALLS = (((-1, 0), NE, NW), ((0, 1), SE, NE), ((1, 0), SW, SE), ((0, -1), NW, SW))   # outside right of P->Q
 
 
-def region_mesh(mask, ztop, level, r0, c0, zoff=0.0):
+def region_mesh(mask, ztop, level, r0, c0, level_z=(0.0,), zoff=0.0):
     """Closed mesh of the cells in `mask` (sub-raster at global offset r0, c0).
 
-    ztop: corner heights (global (NR+1, NC+1) array or scalar); level: per-cell bottom level (LEVEL_Z
-    index) or None. Diagonal-only contacts get separate vertices (manifold). Returns verts, faces, top
-    face -> cell index (rows, cols in the sub-raster) for colouring.
+    ztop: corner heights (global (NR+1, NC+1) array or scalar); level: per-cell bottom level (index into
+    the ascending level_z, < NL) or None. Diagonal-only contacts get separate vertices (manifold).
+    Returns verts, faces, top face -> cell index (rows, cols in the sub-raster) for colouring.
     """
+    LEVEL_Z = list(level_z)
+    assert len(LEVEL_Z) <= NL
     m = np.pad(mask, 1)
     R, Cc = m.shape
     lv = np.zeros(m.shape, np.int64) if level is None else np.pad(level.astype(np.int64), 1)
@@ -765,7 +731,7 @@ def region_mesh(mask, ztop, level, r0, c0, zoff=0.0):
     tkeys = np.concatenate([ck[k] for k in (NW, NE, SW, SE)])
     tu, tinv = np.unique(tkeys, return_inverse=True)
     t = dict(zip((NW, NE, SW, SE), np.split(tinv, 4)))
-    bkeys = np.concatenate([ck[k] * 4 + lev for k in (NW, NE, SW, SE)])
+    bkeys = np.concatenate([ck[k] * NL + lev for k in (NW, NE, SW, SE)])
     bu, binv = np.unique(bkeys, return_inverse=True)
     nt = len(tu)
     bo = dict(zip((NW, NE, SW, SE), np.split(binv + nt, 4)))
@@ -774,9 +740,9 @@ def region_mesh(mask, ztop, level, r0, c0, zoff=0.0):
         corner = keys // 2
         return X0 + (c0 - 1 + corner % (Cc + 1)) * CELL, Y0 - (r0 - 1 + corner // (Cc + 1)) * CELL
     tx, ty = xy(tu)
-    bx, by = xy(bu // 4)
+    bx, by = xy(bu // NL)
     verts = np.vstack([np.column_stack([tx, ty, zt.ravel()[tu // 2]]),
-                       np.column_stack([bx, by, np.asarray(LEVEL_Z)[bu % 4]])])
+                       np.column_stack([bx, by, np.asarray(LEVEL_Z)[bu % NL]])])
     verts[:, 2] += zoff
 
     faces = [np.column_stack([t[SW], t[SE], t[NE]]), np.column_stack([t[SW], t[NE], t[NW]]),
@@ -800,35 +766,36 @@ def region_mesh(mask, ztop, level, r0, c0, zoff=0.0):
         mid = np.zeros(len(kp), bool)
         for lvl in range(1, nlev):
             inside = (lo < lvl) & (up > lvl)
-            mid |= inside & (np.isin(kp * 4 + lvl, bu) | np.isin(kq * 4 + lvl, bu))
+            mid |= inside & (np.isin(kp * NL + lvl, bu) | np.isin(kq * NL + lvl, bu))
         simple = ~mid
         ks_p, ks_q, lo_s, up_s = kp[simple], kq[simple], lo[simple], up[simple]
-        bp = np.searchsorted(bu, ks_p * 4 + lo_s) + nt
-        bq = np.searchsorted(bu, ks_q * 4 + lo_s) + nt
+        bp = np.searchsorted(bu, ks_p * NL + lo_s) + nt
+        bq = np.searchsorted(bu, ks_q * NL + lo_s) + nt
         is_top = up_s == nlev
         up_p = np.where(is_top, np.searchsorted(tu, ks_p), 0)
         up_q = np.where(is_top, np.searchsorted(tu, ks_q), 0)
         st = ~is_top
-        up_p[st] = np.searchsorted(bu, ks_p[st] * 4 + up_s[st]) + nt
-        up_q[st] = np.searchsorted(bu, ks_q[st] * 4 + up_s[st]) + nt
+        up_p[st] = np.searchsorted(bu, ks_p[st] * NL + up_s[st]) + nt
+        up_q[st] = np.searchsorted(bu, ks_q[st] * NL + up_s[st]) + nt
         faces.append(np.column_stack([bp, bq, up_q]))
         faces.append(np.column_stack([bp, up_q, up_p]))
         extra = []
         for p_, q_, l_, u_ in zip(kp[mid].tolist(), kq[mid].tolist(), lo[mid].tolist(), up[mid].tolist()):
-            colp = _column(p_, l_, u_, present, bidx, tidx, nlev)
-            colq = _column(q_, l_, u_, present, bidx, tidx, nlev)
+            colp = _column(p_, l_, u_, present, bidx, tidx, LEVEL_Z)
+            colq = _column(q_, l_, u_, present, bidx, tidx, LEVEL_Z)
             extra.extend(_zipper(colp, colq))
         if extra:
             faces.append(np.array(extra))
     return verts.astype(np.float32), np.vstack(faces).astype(np.int32), top_cells
 
 
-def _column(k, lo, up, present, bidx, tidx, nlev):
-    col = [(LEVEL_Z[lo], bidx[k * 4 + lo])]
+def _column(k, lo, up, present, bidx, tidx, LEVEL_Z):
+    nlev = len(LEVEL_Z)
+    col = [(LEVEL_Z[lo], bidx[k * NL + lo])]
     for lvl in range(lo + 1, min(up, nlev)):
-        if k * 4 + lvl in present:
-            col.append((LEVEL_Z[lvl], bidx[k * 4 + lvl]))
-    col.append((1e9, tidx[k]) if up == nlev else (LEVEL_Z[up], bidx[k * 4 + up]))
+        if k * NL + lvl in present:
+            col.append((LEVEL_Z[lvl], bidx[k * NL + lvl]))
+    col.append((1e9, tidx[k]) if up == nlev else (LEVEL_Z[up], bidx[k * NL + up]))
     return col
 
 
@@ -858,41 +825,30 @@ def volume(v, f):
     return np.einsum("ij,ij->i", a, np.cross(b, c)).sum() / 6
 
 
-# --- ocean ---------------------------------------------------------------------
-def ocean_tiles(inside, land, lon, lat):
-    ocean = inside & ~land
-    lab, n = ndimage.label(ocean)
-    sizes = ndimage.sum(ocean, lab, np.arange(1, n + 1)) * CELL * CELL
-    ocean &= np.isin(lab, np.nonzero(sizes >= MIN_ISLAND)[0] + 1)
+# --- black lines ------------------------------------------------------------------
+def plate_lines(plate, country, lakes, lon, lat):
+    """Black centrelines per plate: seams, map outline, country borders (BORDER_W), lake shores (0.5 mm),
+    GRATICULE lines on the ocean. Returns {plate: [(xy, width, kind)]}, max deviation (mm)."""
+    land = country > 0
     nlon = int(360 / GRATICULE)
     gi = np.clip(((lon + 180) // GRATICULE).astype(int), 0, nlon - 1)
     gj = np.clip(((lat - LAT_MIN) // GRATICULE).astype(int), 0, int((90 - LAT_MIN) / GRATICULE) - 1)
-    grat = np.where(inside, gj * nlon + gi + 1, 0)
-    tile = np.where(ocean, grat, 0)
-    merge_regions(tile)
-    ids = np.unique(tile[tile > 0])
-    lut = np.zeros(tile.max() + 1, dtype=np.int32)
-    lut[ids] = np.arange(1, len(ids) + 1)
-    tile = lut[tile]
-    return tile, grat
+    grat = np.where(plate > 0, gj * nlon + gi + 1, 0)
+    wet = np.where(plate > 0, np.where(land, 1, 2), 0)
 
+    def cond(pa, ca, la, ga, wa, pb, cb, lb, gb, wb):
+        return ((pa > 0) | (pb > 0)) & ((pa != pb) | ((wa == 1) & (wb == 1) & ((ca != cb) | (la != lb)))
+                                        | ((wa == 2) & (wb == 2) & (ga != gb)))
+    pp, cp, lp, wp = (np.pad(r, 1).ravel() for r in (plate, country, lakes, wet))
 
-def ocean_lines(tile, grat, inside):
-    """Black graticule lines between ocean cells and the map outline along the ocean, per plate."""
-    def cond(ta, ga, ia, tb, gb, ib):
-        return ((ta > 0) & (tb > 0) & (ga != gb)) | ((ia != ib) & ((ta > 0) | (tb > 0)))
-    return vector_lines(cond, (tile, grat, inside), tile, lambda a, b: np.full(len(a), BORDER_W))
-
-
-def land_lines(country, piece, lake):
-    """Black lines on land per piece: country borders and piece seams (BORDER_W), lake shores (GAP)."""
-    def cond(ca, pa, la, cb, pb, lb):
-        return (pa > 0) & (pb > 0) & ((ca != cb) | (pa != pb) | (la != lb))
-    cp, pp = np.pad(country, 1).ravel(), np.pad(piece, 1).ravel()
+    def kind(a, b):
+        return np.select([(pp[a] == 0) | (pp[b] == 0), pp[a] != pp[b],
+                          (wp[a] == 1) & (wp[b] == 1) & (cp[a] != cp[b]),
+                          (wp[a] == 1) & (wp[b] == 1)], [4, 1, 2, 3], 5)
 
     def width(a, b):
-        return np.where((cp[a] != cp[b]) | (pp[a] != pp[b]), BORDER_W, GAP_CELLS * CELL)
-    return vector_lines(cond, (country, piece, lake), piece, width)
+        return np.where(kind(a, b) == 3, GAP_CELLS * CELL, BORDER_W)
+    return vector_lines(cond, (plate, country, lakes, grat, wet), plate, width, kind)
 
 
 # --- main ------------------------------------------------------------------------
@@ -975,119 +931,548 @@ def simplify(v, f, top_flags, top_err, bot_err=FLAT_ERR):
     return v[used], f2.reshape(-1, 3).astype(np.int32), np.concatenate(flags)
 
 
-def build_objects(lab, sl_of, ztop_fn, level, kind, names_fn, top_err, black, depth, paint=None):
-    """Watertight piece per region id. black: {id: polygons} -> vector modifier from `depth` below the
-    surface (black filament) + preview decal; paint: cells shown as painted (lakes) in the preview."""
-    objs = {}
-    for pid, sl in enumerate(sl_of, start=1):
-        if sl is None:
+def plate_slice(plate, k, pad=1):
+    sl = ndimage.find_objects((plate == k).astype(np.int8))[0]
+    return tuple(slice(max(s.start - pad, 0), s.stop + pad) for s in sl)
+
+
+def build_plate(plate, k, zc, level, level_z, paint, black):
+    """Watertight mesh of plate k (+ black inlay modifier and preview decal for the polygons `black`).
+    paint: preview material per cell (0 land, 1 ocean, 2 lake)."""
+    sl = plate_slice(plate, k)
+    region = plate[sl] == k
+    v, f, (tr, tc) = region_mesh(region, zc, np.where(region, level[sl], 0), sl[0].start, sl[1].start, level_z)
+    v, f, flags = simplify(v, f, paint[sl][tr, tc].astype(np.int8), TERRAIN_ERR)
+    assert check_watertight(f), f"plate {k} not watertight"
+    obj = {"v": v, "f": f, "flags": flags}
+    if black is not None and not black.is_empty:
+        (obj["iv"], obj["if"]), (obj["dv"], obj["df"]) = prism_mesh([black], zc, INLAY_DEPTH, Z_SPLIT)
+        assert check_watertight(obj["if"]), f"plate {k} line modifier not watertight"
+    return obj
+
+
+def fix_saddles(zb, inside, free, rounds=50):
+    """Remove 2x2 checkerboard bottoms (both cells of one diagonal deeper than both of the other):
+    their walls would meet four to an edge. Free (chamfer) cells of the deep diagonal go up to the
+    shallow pair, else free cells of the shallow pair go down. Outside cells count as infinitely deep."""
+    zb = zb.astype(np.float64)
+    for _ in range(rounds):
+        z = np.where(inside, zb, np.inf)
+        a, b, c, d = z[:-1, :-1], z[:-1, 1:], z[1:, :-1], z[1:, 1:]
+        s1 = np.minimum(a, d) > np.maximum(b, c)
+        s2 = np.minimum(b, c) > np.maximum(a, d)
+        s = (s1 | s2) & (np.isfinite(a) | np.isfinite(d)) & (np.isfinite(b) | np.isfinite(c))
+        if not s.any():
+            break
+        r, cc = np.nonzero(s)
+        hi = np.where(s1[r, cc], 0, 1)
+        lo_max = np.where(hi == 0, np.maximum(b, c)[r, cc], np.maximum(a, d)[r, cc])
+        hi_min = np.where(hi == 0, np.minimum(a, d)[r, cc], np.minimum(b, c)[r, cc])
+        new = np.full(zb.shape, np.inf)
+        rais = np.full(zb.shape, -np.inf)
+        offs = {0: ((0, 0), (1, 1)), 1: ((0, 1), (1, 0))}
+        for h in (0, 1):
+            m = hi == h
+            hi_cells = [(r[m] + dr, cc[m] + dc) for dr, dc in offs[h]]
+            lo_cells = [(r[m] + dr, cc[m] + dc) for dr, dc in offs[1 - h]]
+            can = np.zeros(m.sum(), bool)
+            for rr, c2 in hi_cells:
+                ok = free[rr, c2] & inside[rr, c2]
+                np.minimum.at(new, (rr[ok], c2[ok]), lo_max[m][ok])
+                can |= ok
+            for rr, c2 in lo_cells:
+                ok = ~can & free[rr, c2] & inside[rr, c2]
+                np.maximum.at(rais, (rr[ok], c2[ok]), hi_min[m][ok])
+        dn = np.isfinite(new)
+        zb[dn] = np.minimum(zb[dn], new[dn])
+        up = np.isfinite(rais) & ~dn
+        zb[up] = np.maximum(zb[up], np.minimum(rais[up], WELD_CHAMFER))
+    return zb.astype(np.float32)
+
+
+def bottom_levels(plate, link_level, anchors):
+    """Underside: weld chamfer along every seam (stepped 45 deg, stops WELD_GAP before link pockets),
+    link pockets / pin holes, insert holes. Returns per-cell level index, level z list, chamfer mask."""
+    zb = np.zeros(plate.shape, np.float32)
+    weld = np.zeros(plate.shape, bool)
+    if WELD_CHAMFER > 0:
+        seam = line_cells(plate, plate > 0, 1)
+        n = max(1, int(round(WELD_CHAMFER / CELL)))
+        d = ndimage.distance_transform_cdt(~seam, metric="chessboard")
+        weld = (d < n) & (plate > 0) & ~ndimage.binary_dilation(
+            link_level > 0, iterations=int(round(WELD_GAP / CELL)) + 1)
+        zb[weld] = WELD_CHAMFER * (1 - d[weld] / n)
+    zb[link_level == 1] = POCKET_Z
+    zb[link_level == 2] = PIN_Z
+    rr = INSERT_D / 2 / CELL
+    for pts in anchors.values():
+        for x, y in pts:
+            c, r = to_px(x, y)
+            r0, c0 = int(r - rr - 1), int(c - rr - 1)
+            gr, gc = np.mgrid[r0:r0 + int(2 * rr) + 3, c0:c0 + int(2 * rr) + 3]
+            m = np.hypot(gr + 0.5 - r, gc + 0.5 - c) <= rr
+            zb[gr[m], gc[m]] = INSERT_DEPTH
+    zb = fix_saddles(zb, plate > 0, zb <= WELD_CHAMFER + 1e-4)
+    level_z = sorted({round(float(z), 4) for z in np.unique(zb)})
+    level = np.searchsorted(np.array(level_z, np.float32), np.round(zb, 4)).astype(np.int8)
+    return level, level_z, weld
+
+
+def split_items(items, zcell, zmax):
+    """Centreline items -> (parts on ground <= zmax, parts above): lines split where they cross zmax,
+    letter strokes go whole (by their highest point)."""
+    low, high = [], []
+    for xy, w, kind in items:
+        c, r = to_px(xy[:, 0], xy[:, 1])
+        z = zcell[np.clip(r.astype(int), 0, NR - 1), np.clip(c.astype(int), 0, NC - 1)]
+        if kind == 6:
+            (low if z.max() <= zmax else high).append((xy, w, kind))
             continue
-        sl = tuple(slice(max(s.start - 1, 0), s.stop + 1) for s in sl)
-        region = lab[sl] == pid
-        lev = None if level is None else np.where(region, level[sl], 0)
-        v, f, (tr, tc) = region_mesh(region, ztop_fn(), lev, sl[0].start, sl[1].start)
-        flags = np.zeros(len(tr), np.int8)           # preview material: 0 relief, 2 paint (lake)
-        if paint is not None:
-            flags[:] = 2 * paint[sl][tr, tc]
-        v, f, flags = simplify(v, f, flags, top_err)
-        assert check_watertight(f), f"{kind} {pid} not watertight"
-        obj = {"v": v, "f": f, "black": flags, "label": names_fn(pid, sl, region)}
-        if black.get(pid):
-            (obj["iv"], obj["if"]), (obj["dv"], obj["df"]) = prism_mesh(black[pid], ztop_fn(), depth)
-            assert check_watertight(obj["if"]), f"{kind} {pid} line modifier not watertight"
-        objs[f"{kind}{pid}"] = obj
-    return objs
+        ok = z <= zmax
+        cut = np.flatnonzero(np.diff(ok.astype(np.int8))) + 1
+        start = 0
+        for e in list(cut) + [len(xy)]:
+            part = xy[max(start - 1, 0):e + 1] if start else xy[:e + 1]
+            if len(part) >= 2:
+                (low if ok[start] else high).append((part, w, kind))
+            start = e
+    return low, high
 
 
-def main():
+def rasterize_lines(items, px):
+    img = Image.new("1", (NC, NR), 0)
+    d = ImageDraw.Draw(img)
+    for xy, _, _ in items:
+        c, r = to_px(xy[:, 0], xy[:, 1])
+        d.line(list(zip(c.tolist(), r.tolist())), fill=1, width=px)
+    return np.array(img, bool)
+
+
+def black_layers(items, zc, depth):
+    """Layers (index into layer_tops) that hold black for inlay items: every 0.5 mm along a line the
+    modifier spans max(surface - depth, Z_SPLIT) .. surface; a layer counts if its middle is inside."""
+    if not items:
+        return set()
+    pts = np.vstack([np.asarray(shapely.segmentize(shapely.LineString(xy), 0.5).coords) for xy, _, _ in items])
+    z = ndimage.map_coordinates(zc, [(Y0 - pts[:, 1]) / CELL, (pts[:, 0] - X0) / CELL], order=1)
+    tops = layer_tops(float(z.max()) + 1)
+    mids = (np.r_[0.0, tops[:-1]] + tops) / 2
+    lo = np.searchsorted(mids, np.maximum(z - depth, Z_SPLIT))
+    hi = np.searchsorted(mids, z)
+    mark = np.zeros(len(mids) + 1, int)
+    np.add.at(mark, lo, 1)
+    np.add.at(mark, hi, -1)
+    return set(np.flatnonzero(np.cumsum(mark)[:-1] > 0).tolist())
+
+
+BLACK_MODES = ("inlay", "groove", "hybrid", "overlay")
+
+
+def black_split(mode, items, zcell, zmax):
+    """(inlay items, groove items) of one plate for a BLACK_MODE."""
+    if mode == "inlay":
+        return items, []
+    if mode == "groove":
+        return [], items
+    if mode == "hybrid":
+        return split_items(items, zcell, zmax)
+    return [], []
+
+
+def colour_set(white, band_z):
+    """AMS slots and colour layer ranges (z from, z to, colour) of a plate; black is the modifier."""
+    if white:
+        return (["green", "brown", "white", "black"],
+                [(0.0, band_z[0], "green"), (band_z[0], band_z[1], "brown"), (band_z[1], 99.0, "white")])
+    return (["green", "brown", "blue", "black"],
+            [(0.0, OCEAN_T, "blue"), (OCEAN_T, band_z[0], "green"), (band_z[0], 99.0, "brown")])
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--black-mode", default=BLACK_MODE, choices=BLACK_MODES)
+    ap.add_argument("--plates", default="", help="only mesh these plate ids (comma list, test run)")
+    args = ap.parse_args(argv)
+    mode = args.black_mode
+    only = {int(s) for s in args.plates.split(",") if s}
+    tag = "" if (mode == BLACK_MODE and not only) else f"_{mode}" + ("_test" if only else "")
+    t0 = time.time()
+
+    def log(msg):
+        print(f"[{time.time() - t0:6.0f} s] {msg}", flush=True)
     os.makedirs(OUT, exist_ok=True)
-    country, elev, names, a3, inside, lon, lat, feats = build_rasters()
-    country, piece, cut = make_pieces(country, a3)
-    land = piece > 0
+    os.makedirs(RENDERS, exist_ok=True)
+    country, elev, elev_mean, names, a3, inside, lon, lat, feats = build_rasters()
+    country = WP.fix_land(country, inside, CELL)
+    land = country > 0
+    ocean = inside & ~land
+    high = land & (elev > BAND_ELEV[1])
+    log(f"rasters {NC}x{NR}, PEAK_MODE {PEAK_MODE}")
+
+    # partition
+    steep_m = (ndimage.maximum_filter(elev, 9) - ndimage.minimum_filter(elev, 9)) > 600
+    tiles, _ = WP.plan(GRID, lon, lat, land, ocean, high, steep_m, LAT_MIN)
+    tile, plate = WP.plate_raster(GRID, tiles, lon, lat, country, inside, log=log)
+    ids = [int(k) for k in np.unique(plate[plate > 0])]
+    white = {k: bool(tiles[k - 1]["white"]) for k in ids}
+    log(f"plan: {len(ids)} plates, white plates {[k for k in ids if white[k]]}")
+
+    # heights, lines, names
     lakes, rivers = water_rasters(land)
-    zcell, low = cell_heights(land, elev, lakes, rivers)
-    zc = corner_heights(land, zcell, low)
-    borders = line_cells(country, land, BORDER_CELLS) | line_cells(piece, land, BORDER_CELLS)
     lake = lakes > 0
+    zcell, low = cell_heights(land, elev, lakes, rivers)
+    band_z = [snap_layer(float(elev_to_z(e))) for e in BAND_ELEV]
+    lines, dev = plate_lines(plate, country, lakes, lon, lat)
+    borders = line_cells(country, land, BORDER_CELLS) | line_cells(plate, plate > 0, BORDER_CELLS)
     coast = land & ndimage.binary_dilation(~land)
     free = land & ~ndimage.binary_dilation(borders | lake | rivers | coast, iterations=GAP_CELLS)
     free_code = land & ~ndimage.binary_dilation(borders | lake, iterations=GAP_CELLS)
     steep = (ndimage.maximum_filter(zcell, STEEP_WIN) - ndimage.minimum_filter(zcell, STEEP_WIN)) > STEEP
     text, shapes, placed, skipped = place_names(country, feats, free, free_code, steep)
-    land_black, land_dev = land_lines(country, piece, lake)
-    land_black = {pid: [g] for pid, g in land_black.items()}
-    for (r, c), g in shapes:
-        land_black.setdefault(int(piece[r, c]), []).append(g)
-    # no link pocket directly under a lake or river groove (pin holes would get too close to the top)
-    level, links = place_links(piece, ndimage.binary_dilation(lake | rivers, iterations=GAP_CELLS))
-    tile, grat = ocean_tiles(inside, land, lon, lat)
-    ocean_black, ocean_dev = ocean_lines(tile, grat, inside)
-    ocean_black = {pid: [g] for pid, g in ocean_black.items()}
+    for (r, c), _, strokes in shapes:
+        lines.setdefault(int(plate[r, c]), []).extend((s_, STROKE, 6) for s_ in strokes)
+    log(f"lines: {sum(len(v) for v in lines.values())} centrelines, max deviation {dev:.2f} mm; "
+        f"names {len(placed)}, skipped {len(skipped)}: {', '.join(skipped)}")
 
-    bands = [snap_layer(float(elev_to_z(e))) for e in BAND_ELEV]
+    # black: grooves go into the heights, inlays become modifiers
+    zmax_black = BLACK_MAX_Z if BLACK_MAX_Z is not None else band_z[0]
+    inlay, groove = {}, []
+    for k, items in lines.items():
+        inlay[k], g_ = black_split(mode, items, zcell, zmax_black)
+        groove += g_
+    if groove:
+        gm = rasterize_lines(groove, max(1, int(round(GROOVE_W / CELL)) - 1)) & (plate > 0)
+        low = np.where(gm, np.minimum(low, zcell - GROOVE_DEPTH), low)
+    zc = corner_heights(land, zcell, low)
 
-    def land_name(pid, sl, region):
-        cids, cnt = np.unique(country[sl][region], return_counts=True)
-        return names[cids[np.argmax(cnt)]]
+    # underside: links, anchors, weld groove
+    link_level, links = place_links(plate, np.zeros(plate.shape, bool))
+    seams = WP.seam_edges(plate, tile, country, land)
+    seam_len = {p: sum(v.values()) * CELL for p, v in seams.items()}
+    keep = rasterize_lines([it for v in lines.values() for it in v], 1) | lake | rivers
+    keep = ndimage.binary_dilation(keep, iterations=int(np.ceil((INSERT_OD / 2 + 1.0) / CELL)))
+    allowed = np.zeros(plate.shape, bool)
+    for k in ids:
+        sl = plate_slice(plate, k)
+        m = plate[sl] == k
+        allowed[sl] |= m & (ndimage.distance_transform_edt(np.pad(m, 1))[1:-1, 1:-1] * CELL >= WP.ANCHOR_EDGE)
+    anchors, area, anchored = WP.choose_anchors(GRID, plate, seam_len, allowed & ~keep)
+    level, level_z, weld = bottom_levels(plate, link_level, anchors)
+    log(f"links {len(links)}, anchors {sum(len(v) for v in anchors.values())} on {len(anchors)} plates, "
+        f"bottom levels {level_z}")
 
-    zmax = float(zc.max())
-    pieces = build_objects(piece, ndimage.find_objects(piece), lambda: zc, level, "L", land_name, TERRAIN_ERR,
-                           land_black, INLAY_DEPTH, paint=lake)
-    oceans = build_objects(tile, ndimage.find_objects(tile), lambda: OCEAN_T, None, "M",
-                           lambda pid, sl, region: f"Meer {pid}", FLAT_ERR, ocean_black, LINE_DEPTH)
+    # meshes
+    paint = np.where(lake, 2, np.where(ocean, 1, 0)).astype(np.int8)
+    objs = {}
+    for k in ids:
+        if only and k not in only:
+            continue
+        black = buffer_lines(inlay[k]) if inlay.get(k) else None
+        objs[k] = build_plate(plate, k, zc, level, level_z, paint, black)
+        mod = f", modifier {len(objs[k]['if'])}" if "if" in objs[k] else ""
+        log(f"plate {k}: {len(objs[k]['f'])} triangles{mod}")
 
-    with open(os.path.join(OUT, "bands.json"), "w") as fh:
-        json.dump({"band_z": bands, "band_elev_m": BAND_ELEV, "max_z": zmax, "ocean_t": OCEAN_T,
-                   "line_depth": LINE_DEPTH, "level_z": LEVEL_Z, "links": len(links),
-                   "z_split": Z_SPLIT, "coarse_layer": COARSE_LAYER, "layer": LAYER}, fh, indent=1)
+    info = plate_info(ids, plate, tile, tiles, white, country, land, ocean, high, names, feats, zcell, zc, lines,
+                      seams, links, anchors, area, band_z, zmax_black, objs)
+    write_outputs(tag, mode, ids, plate, tile, text, lake, rivers, lines, links, anchors, info, objs, band_z,
+                  level_z, weld)
+    report(info, ids, plate, seams, seam_len, links, anchors, anchored, area, elev, elev_mean, land, high,
+           white, country, names, feats, band_z, mode, zc, objs, log)
+    if not tag:
+        render_overview(plate, land, ocean, seams, tile, country, info, anchors, ids)
+    log("done")
+
+
+# --- per-plate data, estimates -------------------------------------------------------
+OLD_RANGES = [(0.0, 0.2), (0.2, 0.2), (5.6, LAYER)]            # 0.2 base, 0.08 everywhere above
+THIN_SHIFT = 3.0                                               # comparison: ocean 3 mm, everything 3 mm lower
+THIN_RANGES = [(0.0, FIRST_LAYER), (FIRST_LAYER, COARSE_LAYER), (round(Z_SPLIT - 3.08, 3), LAYER)] + \
+    ([] if Z_MID is None else [(Z_MID - THIN_SHIFT, MID_LAYER)])
+TIME_OVERHEAD = 3.0     # s per layer (travel, z move, retracts)
+TIME_FILL = 0.3         # printed fraction of a layer's area (15 % sparse infill + walls + skins, rough)
+TIME_FLOW = 12.0        # mm^3/s effective
+TIME_CHANGE = 80.0      # s per filament change (AMS swap + flush)
+DENSITY = 1.24          # g/cm^3 PLA
+
+
+def print_time(ztop_sorted, cell_area, ranges, changes=0):
+    """Rough print time (h) of one plate: per layer overhead + printed volume of its cross-section."""
+    tops = layer_tops(float(ztop_sorted[-1]), ranges)
+    bot = np.r_[0.0, tops[:-1]]
+    n_above = len(ztop_sorted) - np.searchsorted(ztop_sorted, (bot + tops) / 2)
+    vol = (n_above * cell_area * (tops - bot)).sum() * TIME_FILL
+    return (len(tops) * TIME_OVERHEAD + vol / TIME_FLOW + changes * TIME_CHANGE) / 3600, len(tops)
+
+
+def plate_info(ids, plate, tile, tiles, white, country, land, ocean, high, names, feats, zcell, zc, lines,
+               seams, links, anchors, area, band_z, zmax_black, objs):
+    info = {}
+    a = CELL * CELL
+    for k in ids:
+        sl = plate_slice(plate, k, 0)
+        m = plate[sl] == k
+        fits, rot, wh, cen = WP.plate_fit(GRID, m, sl[0].start, sl[1].start)
+        neck, ins = WP.neck_width(m, CELL)
+        cid, cnt = np.unique(country[sl][m & land[sl]], return_counts=True)
+        land_a = float((m & land[sl]).sum() * a)
+        top = feats[cid[np.argmax(cnt)] - 1]["properties"] if len(cid) else None
+        label = (top.get("NAME_DE") or top["NAME"]) if top is not None and land_a > 0.1 * area[k] else "Meer"
+        slots, ranges = colour_set(white[k], band_z)
+        types = {}
+        nbs = {}
+        for (p, q), d in seams.items():
+            if k in (p, q):
+                o = q if p == k else p
+                nbs[o] = round(sum(d.values()) * CELL, 1)
+                for t, n in d.items():
+                    types[t] = types.get(t, 0) + n * CELL
+        tot = sum(types.values())
+        main_t = max(types, key=types.get) if types else "-"
+        stype = main_t if tot and types[main_t] >= 0.75 * tot else "mixed"
+        zs = np.sort(zcell[sl][m].astype(np.float64))
+        zmax = float(zs[-1])
+        trans = sum(1 for z0, _, _ in ranges if z0 < zmax) - 1
+        layers = {"inlay": len(black_layers(lines.get(k, []), zc, INLAY_DEPTH)), "groove": 0,
+                  "hybrid": len(black_layers(black_split("hybrid", lines.get(k, []), zcell, zmax_black)[0],
+                                             zc, INLAY_DEPTH)), "overlay": 0}
+        changes = {md: trans + n for md, n in layers.items()}
+        t_new, n_new = print_time(zs, a, LAYER_RANGES, changes["inlay"])
+        t_old, n_old = print_time(zs, a, OLD_RANGES, changes["inlay"])
+        t_thin, n_thin = print_time(zs - THIN_SHIFT, a, THIN_RANGES, changes["inlay"])
+        lk = [lnk for lnk in links if k in lnk[0]]
+        info[k] = {
+            "id": k, "name": f"P{k:02d} {label}", "set": "white" if white[k] else "blue", "slots": slots,
+            "colour_ranges": ranges, "tile_lonlat": tiles[k - 1]["ll"], "land_only": tiles[k - 1]["land_only"],
+            "fits": bool(fits), "rotation_deg": round(float(rot), 2), "size_mm": [round(float(wh[0]), 1),
+                                                                                  round(float(wh[1]), 1)],
+            "bed_transform": WP.bed_transform(rot, cen).round(4).tolist(),
+            "area_mm2": round(float(area[k])), "land_mm2": round(land_a), "ocean_mm2": round(float(
+                (m & ocean[sl]).sum() * a)), "high_mm2": round(float((m & high[sl]).sum() * a), 1),
+            "neck_mm": round(float(neck), 1), "inscribed_mm": round(float(ins), 1),
+            "neighbours": {str(o): v for o, v in sorted(nbs.items())},
+            "seam_types_mm": {t: round(v, 1) for t, v in types.items()}, "seam_type": stype,
+            "links": len(lk), "inserts": [[round(x, 2), round(y, 2)] for x, y in anchors.get(k, [])],
+            "max_z": round(zmax, 2), "black_layers": layers, "tool_changes": changes,
+            "layers": {"now": n_new, "old_plan": n_old, "thin_ocean": n_thin},
+            "print_h": {"now": round(t_new, 2), "old_plan": round(t_old, 2), "thin_ocean": round(t_thin, 2)},
+        }
+        if k in objs:
+            info[k]["volume_cm3"] = round(volume(objs[k]["v"], objs[k]["f"]) / 1000, 1)
+            info[k]["triangles"] = int(len(objs[k]["f"]))
+    return info
+
+
+# --- outputs -----------------------------------------------------------------------
+def write_outputs(tag, mode, ids, plate, tile, text, lake, rivers, lines, links, anchors, info, objs, band_z,
+                  level_z, weld):
     arrays = {}
-    labels = {}
-    for key, o in {**pieces, **oceans}.items():
-        labels[key] = o["label"]
-        for k in ("v", "f", "black", "iv", "if", "dv", "df"):
-            if k in o:
-                arrays[f"{key}_{k}"] = o[k]
-    np.savez_compressed(os.path.join(OUT, "pieces.npz"), **arrays, labels=json.dumps(labels),
-                        piece_raster=piece.astype(np.int16), tile_raster=tile.astype(np.int16),
+    for k in ids:
+        M = np.array(info[k]["bed_transform"])
+        items = lines.get(k, [])
+        if items:
+            xy = np.vstack([it[0] for it in items])
+            arrays[f"P{k}_lxy"] = xy.astype(np.float32)
+            arrays[f"P{k}_lbed"] = (xy @ M[:, :2].T + M[:, 2]).astype(np.float32)
+            arrays[f"P{k}_lstart"] = np.cumsum([0] + [len(it[0]) for it in items]).astype(np.int64)
+            arrays[f"P{k}_lw"] = np.array([it[1] for it in items], np.float32)
+            arrays[f"P{k}_lkind"] = np.array([it[2] for it in items], np.int8)
+        for key in ("v", "f", "flags", "iv", "if", "dv", "df"):
+            if k in objs and key in objs[k]:
+                arrays[f"P{k}_{key}"] = objs[k][key]
+    meta = {"black_mode": mode, "peak_mode": PEAK_MODE, "band_elev_m": BAND_ELEV, "band_z": band_z,
+            "ocean_t": OCEAN_T, "base": BASE, "z_split": Z_SPLIT, "layer_ranges": LAYER_RANGES,
+            "inlay_depth": INLAY_DEPTH, "groove": [GROOVE_W, GROOVE_DEPTH], "weld_chamfer": WELD_CHAMFER,
+            "level_z": level_z, "insert": {"d": INSERT_D, "depth": INSERT_DEPTH, "od": INSERT_OD},
+            "line_kinds": LINE_KINDS, "plates": {str(k): info[k] for k in ids},
+            "frames": "meshes / lxy: global map mm (x right, y up, origin at 0 deg / equator); lbed: bed mm via "
+                      "bed_transform (2x3, rotate then shift so the plate is centred on the 256 mm bed); "
+                      "polyline i = l*[lstart[i]:lstart[i+1]], width lw[i], kind lkind[i] (line_kinds)"}
+    np.savez_compressed(os.path.join(OUT, f"plates{tag}.npz"), **arrays, meta=json.dumps(meta),
+                        plate_raster=plate.astype(np.int16), tile_raster=tile.astype(np.int16), text=text,
+                        lake=lake, rivers=rivers, weld=weld,
                         links=np.array([(x, y, 0 if ax == "x" else 1) for _, x, y, ax in links]),
+                        anchors=np.array([(k, x, y) for k, pts in anchors.items() for x, y in pts]),
                         outline=outline_mm(), extent=np.array([X0, X0 + NC * CELL, Y0 - NR * CELL, Y0]))
-
-    # report
-    pairs = {tuple(sorted(p)) for p in _adjacency(piece).items() for p in [(p[0], q) for q in p[1]]}
-    linked = {lk[0] for lk in links}
-    print(f"raster {NC}x{NR}, land {land.sum() * CELL ** 2 / 100:.0f} cm^2, cut along admin-1: {', '.join(cut)}")
-    print(f"land pieces {len(pieces)}, ocean plates {len(oceans)}, links {len(links)} "
-          f"({len(pairs - linked)} of {len(pairs)} seams without link)")
-    print(f"max z {zmax:.2f} mm, bands z {bands}")
-    print(f"lakes {len(np.unique(lakes[lake]))} ({lake.sum() * CELL ** 2:.0f} mm^2), river cells {rivers.sum()}")
-    codes = [t for t, _ in placed if len(t) == 3 and t.isupper() and t.isalpha()]
-    print(f"names placed {len(placed)} (ISO codes {len(codes)}), skipped {len(skipped)}: {', '.join(skipped)}")
-    caps = np.array([c for _, c in placed])
-    print("cap heights mm:", {float(c): int((caps == c).sum()) for c in np.unique(caps)})
-    ntri = sum(len(o["f"]) for o in pieces.values()), sum(len(o["f"]) for o in oceans.values())
-    nlin = sum(len(o.get("if", [])) for o in {**pieces, **oceans}.values())
-    print(f"triangles: land {ntri[0]}, ocean {ntri[1]}, line/text modifiers {nlin}")
-    print(f"vector lines: max deviation from the raster seam land {land_dev:.2f} mm, ocean {ocean_dev:.2f} mm "
-          f"(half line width {BORDER_W / 2} mm)")
-    np.savez_compressed(os.path.join(OUT, "names.npz"), text=text, lake=lake, rivers=rivers,
-                        country=country.astype(np.int16), piece=piece.astype(np.int16))
-    report_material(pieces, oceans, zc, land, borders, bands, piece)
+    with open(os.path.join(OUT, f"plates{tag}.json"), "w", encoding="utf-8") as fh:
+        json.dump(meta, fh, indent=1, ensure_ascii=False)
+    write_mounts(tag, anchors, info)
 
 
-def report_material(pieces, oceans, zc, land, borders, bands, piece):
-    # column heights per cell (corner average) -> split by band / black
-    h = (zc[:-1, :-1] + zc[:-1, 1:] + zc[1:, :-1] + zc[1:, 1:]) / 4
-    a = CELL * CELL / 1000.0                      # cm^3 per mm of height per cell
-    edges = [0.0] + bands + [1e9]
-    green_brown_white = [float((np.clip(h, lo, hi) - lo)[land & ~borders].sum() * a)
-                         for lo, hi in zip(edges, edges[1:])]
-    black = float(h[borders].sum() * a)
-    vol_land = sum(volume(o["v"], o["f"]) for o in pieces.values()) / 1000
-    vol_ocean = sum(volume(o["v"], o["f"]) for o in oceans.values()) / 1000
-    print("solid volume cm^3: green %.0f, brown %.0f, white %.0f, black (borders) %.0f -> land mesh %.0f" %
-          (*green_brown_white, black, vol_land))
-    print(f"ocean plates {vol_ocean:.0f} cm^3 (blue + black top lines)")
-    print(f"PLA if printed solid: land {vol_land * 1.24:.0f} g, ocean {vol_ocean * 1.24:.0f} g")
+def write_mounts(tag, anchors, info):
+    """Insert positions for a drilling template: CSV (global mm, and from the outline's lower left) + DXF
+    (map outline, plate outlines not included, Ø5.5 holes + Ø10 countersink circles, labels)."""
+    import ezdxf
+    ol = outline_mm()
+    x_left, y_bot = ol[:, 0].min(), ol[:, 1].min()
+    flat = [(k, x, y) for k in sorted(anchors) for x, y in anchors[k]]
+    rows = [(i, k, x, y) for i, (k, x, y) in enumerate(flat, 1)]
+    with open(os.path.join(OUT, f"plates_mounts{tag}.csv"), "w", encoding="utf-8") as fh:
+        fh.write("insert;plate;x_mm;y_mm;x_from_left_mm;y_from_bottom_mm\n")
+        for i, k, x, y in rows:
+            fh.write(f"{i};{info[k]['name']};{x:.2f};{y:.2f};{x - x_left:.2f};{y - y_bot:.2f}\n")
+    doc = ezdxf.new(units=4)                        # mm
+    msp = doc.modelspace()
+    msp.add_lwpolyline((ol - [x_left, y_bot]).tolist(), close=True)
+    for i, k, x, y in rows:
+        p = (x - x_left, y - y_bot)
+        msp.add_circle(p, 2.75)
+        msp.add_circle(p, 5.0)
+        msp.add_text(f"{i} P{k:02d}", height=4).set_placement((p[0] + 6, p[1] + 2))
+    doc.saveas(os.path.join(OUT, f"plates_mounts{tag}.dxf"))
+
+
+def report(info, ids, plate, seams, seam_len, links, anchors, anchored, area, elev, elev_mean, land, high,
+           white, country, names, feats, band_z, mode, zc, objs, log):
+    a = CELL * CELL
+    p = print
+    p("\n=== plates ===")
+    p(" id  name                     set    size mm (rot)        area   neck  seams        links ins  "
+      "white_lost  maxz")
+    for k in ids:
+        i = info[k]
+        p(f"{k:3d}  {i['name'][:24]:24s} {i['set']:5s}  {i['size_mm'][0]:5.0f} x {i['size_mm'][1]:5.0f} "
+          f"({i['rotation_deg']:5.1f})  {i['area_mm2']:6d}  {i['neck_mm']:5.1f}  {i['seam_type']:11s}  "
+          f"{i['links']:3d}  {len(i['inserts'])}  {0 if white[k] else i['high_mm2']:9.1f}  {i['max_z']:5.2f}")
+    bad = [k for k in ids if not info[k]["fits"]]
+    wet_white = [k for k in ids if white[k] and info[k]["ocean_mm2"] > 0]
+    p(f"bed fit: {'all' if not bad else 'NOT ' + str(bad)}; white plates with ocean: {wet_white or 'none'}")
+    p(f"min neck {min(info[k]['neck_mm'] for k in ids):.1f} mm (plate "
+      f"{min(ids, key=lambda k: info[k]['neck_mm'])}), largest {max(ids, key=lambda k: area[k])} "
+      f"({max(area.values()):.0f} mm^2), smallest {min(ids, key=lambda k: area[k])} ({min(area.values()):.0f} mm^2)")
+    # seams
+    new_len = seam_length(plate)
+    old = os.path.join(OUT, "pieces.npz")
+    if os.path.exists(old):
+        d = np.load(old)
+        pr, tr = d["piece_raster"].astype(np.int32), d["tile_raster"].astype(np.int32)
+        comb = np.where(pr > 0, pr, np.where(tr > 0, tr + 10000, 0))
+        old_all, old_nocoast = seam_length(comb), seam_length(np.where(pr > 0, pr, 0)) + seam_length(tr)
+        p(f"seam length (smoothed lines): now {new_len:.0f} mm; old layout {old_all:.0f} mm incl. coastlines "
+          f"(land/ocean were separate prints), {old_nocoast:.0f} mm without")
+    else:
+        p(f"seam length (smoothed lines): now {new_len:.0f} mm")
+    types = {}
+    for d_ in seams.values():
+        for t, n in d_.items():
+            types[t] = types.get(t, 0) + n * CELL
+    p("seam types (raster edges, mm):", {t: round(v) for t, v in types.items()})
+    linked = {tuple(sorted(lnk[0])) for lnk in links}
+    nolink = [s for s in seams if s not in linked]
+    p(f"links {len(links)}; seams without link: {nolink or 'none'}")
+    per = {}
+    for lnk in links:
+        per[tuple(sorted(lnk[0]))] = per.get(tuple(sorted(lnk[0])), 0) + 1
+    p("links per seam (pair: links / seam mm):",
+      ", ".join(f"{a_}-{b_}: {per.get((a_, b_), 0)}/{seam_len[(a_, b_)]:.0f}" for a_, b_ in sorted(seams)))
+    # white
+    lost = {}
+    for k in ids:
+        if not white[k]:
+            m = (plate == k) & high
+            for cid, n in zip(*np.unique(country[m], return_counts=True)):
+                pr_ = feats[cid - 1]["properties"]
+                nm = pr_.get("NAME_DE") or pr_["NAME"]
+                lost[nm] = lost.get(nm, 0) + n * a
+    tot_high = high.sum() * a
+    p(f"white (> {BAND_ELEV[1]:.0f} m) area {tot_high:.0f} mm^2, on white plates "
+      f"{sum(info[k]['high_mm2'] for k in ids if white[k]):.0f}, printed brown on blue plates "
+      f"{sum(lost.values()):.0f}:",
+      ", ".join(f"{n} {v:.0f}" for n, v in sorted(lost.items(), key=lambda t: -t[1]) if v >= 1))
+    hm = land & (elev_mean > BAND_ELEV[1])
+    p(f"PEAK_MODE {PEAK_MODE}: white area {tot_high:.0f} mm^2 vs mean {hm.sum() * a:.0f}; "
+      f"max elevation {elev[land].max():.0f} m (mean {elev_mean[land].max():.0f}), max z {zc.max():.2f} mm")
+    for nm, (lo, la) in {"Everest": (86.925, 27.988), "Kilimanjaro": (37.353, -3.076),
+                         "Mont Blanc": (6.865, 45.833), "Aconcagua": (-70.011, -32.653)}.items():
+        x, y = mbt_forward(np.array([lo]), np.array([la]))
+        c, r = to_px(x[0] * SCALE, y[0] * SCALE)
+        w = np.s_[int(r) - 4:int(r) + 5, int(c) - 4:int(c) + 5]          # +- 1 mm
+        p(f"  {nm}: printed {elev[w].max():.0f} m (z {elev_to_z(elev[w].max()):.2f}), mean mode "
+          f"{elev_mean[w].max():.0f} m")
+    # anchors
+    n_ins = sum(len(v) for v in anchors.values())
+    p(f"anchors: {n_ins} inserts on {len(anchors)} plates:",
+      "; ".join(f"P{k:02d}: " + ", ".join(f"({x:.0f}, {y:.0f})" for x, y in v) for k, v in sorted(anchors.items())))
+    held = {k: sum(v for (a_, b_), v in seam_len.items()
+                   if (a_ == k and b_ in anchored) or (b_ == k and a_ in anchored)) for k in ids if k not in anchored}
+    p("unanchored plates, seam to anchored plates (mm):", ", ".join(f"P{k:02d} {v:.0f}" for k, v in held.items()))
+    # thickness, layers, time
+    p(f"thickness: ocean {OCEAN_T}, land at sea level {BASE}, max {zc.max():.2f}; Z_SPLIT {Z_SPLIT}; "
+      f"layer ranges {LAYER_RANGES}; weld chamfer {WELD_CHAMFER} -> {OCEAN_T - WELD_CHAMFER:.1f} mm left on "
+      f"the ocean ({OCEAN_T - WELD_CHAMFER - GROOVE_DEPTH:.1f} under a groove line); link pin hole leaves "
+      f"{OCEAN_T - PIN_Z:.1f}; insert hole leaves {OCEAN_T - INSERT_DEPTH:.1f} (ocean)")
+    tot = {key: sum(info[k]["print_h"][key] for k in ids) for key in ("now", "old_plan", "thin_ocean")}
+    lay = {key: sum(info[k]["layers"][key] for k in ids) for key in ("now", "old_plan", "thin_ocean")}
+    p(f"layers (sum over plates) now {lay['now']}, old plan (0.2 base, 0.08 above) {lay['old_plan']}, "
+      f"thin ocean {lay['thin_ocean']}; rough print time h: now {tot['now']:.0f}, old plan {tot['old_plan']:.0f}, "
+      f"3 mm thinner {tot['thin_ocean']:.0f}")
+    vol_extra = sum(area.values()) * THIN_SHIFT / 1000
+    p(f"extra solid volume vs 3 mm thinner: {vol_extra:.0f} cm^3, as printed (x{TIME_FILL}) "
+      f"~{vol_extra * TIME_FILL * DENSITY:.0f} g")
+    if objs:
+        vol = sum(volume(o["v"], o["f"]) for o in objs.values()) / 1000
+        ntri = sum(len(o["f"]) for o in objs.values())
+        p(f"meshes: {len(objs)} plates, solid volume {vol:.0f} cm^3, triangles {ntri}")
+    # black modes
+    p("BLACK_MODE  black layers (sum, max per plate)  tool changes (sum, max per plate)")
+    for md in BLACK_MODES:
+        bl = [info[k]["black_layers"][md] for k in ids]
+        tc = [info[k]["tool_changes"][md] for k in ids]
+        p(f"  {md:8s}  {sum(bl):5d} {max(bl):4d}          {sum(tc):5d} {max(tc):4d}")
+    p(f"screws: M5x16 ISO 7046 (16 incl. head) through a {PANEL_T:.0f} mm back panel -> "
+      f"{16 - PANEL_T:.1f} mm in the 4 mm insert (hole depth {INSERT_DEPTH})")
+
+
+def render_overview(plate, land, ocean, seams, tile, country, info, anchors, ids):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
+    rgb = np.ones(plate.shape + (3,))
+    for k in ids:
+        m = plate == k
+        base = np.array([0.93, 0.93, 0.93]) if info[k]["set"] == "white" else np.array([0.80, 0.88, 0.97])
+        rgb[m] = base
+        rgb[m & land] = base * 0.75 + np.array([0.1, 0.15, 0.0])
+    st = np.zeros(plate.shape, np.int8)
+    for sa, sb in ((np.s_[:, :-1], np.s_[:, 1:]), (np.s_[:-1, :], np.s_[1:, :])):
+        pa, pb = plate[sa], plate[sb]
+        mm = (pa != pb) & (pa > 0) & (pb > 0)
+        typ = np.where(land[sa] & land[sb] & (country[sa] != country[sb]), 1,
+                       np.where(tile[sa] != tile[sb], 2, np.where(land[sa] | land[sb], 3, 4)))
+        st[sa][mm] = typ[mm]
+        st[sb][mm] = typ[mm]
+    st = ndimage.grey_dilation(st, size=5)
+    cols = {1: (0.85, 0.1, 0.1), 2: (0.0, 0.0, 0.0), 3: (0.95, 0.55, 0.0), 4: (0.5, 0.0, 0.7)}
+    for t, c in cols.items():
+        rgb[(st == t) & (plate > 0)] = c
+    rgb[plate == 0] = 1.0
+    ext = [X0, X0 + NC * CELL, Y0 - NR * CELL, Y0]
+    fig, ax = plt.subplots(figsize=(26, 11.5), dpi=80)
+    ax.imshow(rgb, extent=ext, interpolation="nearest")
+    for k in ids:
+        i = info[k]
+        r, c = np.nonzero(plate[::4, ::4] == k)
+        x, y = X0 + (c.mean() * 4 + 2) * CELL, Y0 - (r.mean() * 4 + 2) * CELL
+        txt = f"P{k:02d} {'WEISS' if i['set'] == 'white' else 'blau'}\n{i['size_mm'][0]:.0f}x{i['size_mm'][1]:.0f}"
+        txt += f" ({i['rotation_deg']:.0f}°)" if abs(i["rotation_deg"]) > 0.5 else ""
+        txt += f"\n{i['seam_type']}"
+        ax.text(x, y, txt, ha="center", va="center", fontsize=9, weight="bold",
+                bbox=dict(fc="white" if i["set"] == "blue" else "#ffe9a8", ec="0.3", alpha=0.85))
+    for k, pts in anchors.items():
+        for x, y in pts:
+            ax.plot(x, y, "o", ms=11, mfc="#e8002d", mec="black", mew=1.5)
+    ax.plot(*outline_mm().T, "k-", lw=1)
+    handles = [Line2D([], [], color=c, lw=4) for c in cols.values()] + \
+        [Line2D([], [], ls="", marker="o", ms=10, mfc="#e8002d", mec="black")]
+    ax.legend(handles, ["Naht: Landesgrenze", "Naht: Gradnetz", "Naht: Küste / Land (sonst)",
+                        "Naht: Ecke / Meer (sonst)", "M5-Einschmelzmutter"], loc="lower left", fontsize=11)
+    n_ins = sum(len(v) for v in anchors.values())
+    ax.set_title(f"Weltkarte: {len(ids)} Platten (gelb beschriftet = weißer Satz grün/braun/weiß/schwarz, "
+                 f"sonst blau/grün/braun/schwarz), {n_ins} Einschmelzmuttern", fontsize=14)
+    ax.set_axis_off()
+    fig.tight_layout()
+    fig.savefig(os.path.join(RENDERS, "plates_overview.png"))
+    plt.close(fig)
 
 
 if __name__ == "__main__":

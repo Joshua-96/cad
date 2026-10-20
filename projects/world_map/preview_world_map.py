@@ -1,8 +1,11 @@
-"""Show the whole world map in cadview (http://127.0.0.1:8765): land coloured by height band
-(= AMS slot), lakes, ocean plates, black borders / lettering / graticule as decals on the surface.
+"""Show the plated world map in cadview (http://127.0.0.1:8765): every plate coloured by its own AMS colour
+layer ranges (blue set: blue / green / brown, white set: green / brown / white), lakes, black lines and
+lettering as decals. Plates are pulled apart a little (explode gap) so the seams show; tree entries are
+"Pkk <name> - <colour>".
 
-python preview_world_map.py   (needs exports/pieces.npz + bands.json from world_map.py)
+python preview_world_map.py [--tag _groove] [--explode 0.015]   (needs exports/plates<tag>.npz from world_map.py)
 """
+import argparse
 import json
 import os
 
@@ -12,39 +15,42 @@ from preview import show_mesh
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT = os.path.join(HERE, "exports")
-FILAMENT = ["#5E8C4A", "#B08A5A", "#F4F4F2"]   # AMS slots 1-3: lowland, mountains, high mountains
-BLACK = "#161616"                              # slot 4: borders, cut lines, graticule
-OCEAN = "#1E4A73"
+COLOURS = {"green": "#5E8C4A", "brown": "#B08A5A", "white": "#F4F4F2", "blue": "#1E4A73", "black": "#161616"}
 LAKE = "#3A7CC0"                               # lakes: painted by hand after printing
 DECAL_LIFT = 0.12                              # mm above the surface, preview only
-GROUPS = [("Tiefland", FILAMENT[0]), ("Gebirge", FILAMENT[1]), ("Hochgebirge", FILAMENT[2]), ("Seen", LAKE),
-          ("Meer", OCEAN), ("Schwarz", BLACK)]
 
 
-def main():
-    band_z = json.load(open(os.path.join(OUT, "bands.json")))["band_z"]
-    data = np.load(os.path.join(OUT, "pieces.npz"))
-    labels = json.loads(str(data["labels"]))
-    meshes = [([], []) for _ in GROUPS]           # per colour group: vertex blocks, face blocks
-    decal_v, decal_f = [], []
-    for key in labels:
-        v, f, flag = data[f"{key}_v"], data[f"{key}_f"], data[f"{key}_black"]
-        if key.startswith("L"):
-            group = np.searchsorted(band_z, v[f, 2].mean(axis=1))      # face height -> slot 1..3
-            group[flag == 2] = 3
-        else:
-            group = np.full(len(f), 4)
-        group[flag == 1] = 5
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--tag", default="", help="output tag of world_map.py (e.g. _groove)")
+    ap.add_argument("--explode", type=float, default=0.015,
+                    help="shift each plate by this fraction of its centre's distance from the map centre")
+    args = ap.parse_args(argv)
+    data = np.load(os.path.join(OUT, f"plates{args.tag}.npz"))
+    meta = json.loads(str(data["meta"]))
+    items, decal_v, decal_f = [], [], []
+    for key, info in sorted(meta["plates"].items(), key=lambda kv: int(kv[0])):
+        if f"P{key}_v" not in data:
+            continue
+        v, f, flags = data[f"P{key}_v"], data[f"P{key}_f"], data[f"P{key}_flags"]
+        shift = np.float32([*(v[:, :2].min(0) + v[:, :2].max(0)) / 2 * args.explode, 0])
+        v = v + shift
+        zf = v[f, 2].mean(axis=1)
+        names = [c for _, _, c in info["colour_ranges"]]
+        group = np.zeros(len(f), int)
+        for i, (z0, _, _) in enumerate(info["colour_ranges"]):
+            group[zf >= z0] = i
+        group[flags == 2] = len(names)
         for g in np.unique(group):
-            vs, fs = meshes[g]
-            fs.append(f[group == g] + sum(len(x) for x in vs))
-            vs.append(v)
-        if f"{key}_dv" in data:
-            decal_f.append(data[f"{key}_df"] + sum(len(x) for x in decal_v))
-            decal_v.append(data[f"{key}_dv"] + np.float32([0, 0, DECAL_LIFT]))
-    items = [(name, np.vstack(vs), np.vstack(fs), colour) for (name, colour), (vs, fs) in zip(GROUPS, meshes) if fs]
-    items.append(("Linien und Schrift", np.vstack(decal_v), np.vstack(decal_f), BLACK))
-    show_mesh(items, name="Weltkarte", smooth=True)
+            colour = names[g] if g < len(names) else "lake"
+            items.append((f"{info['name']} - {colour}", v, f[group == g],
+                          COLOURS.get(colour, LAKE)))
+        if f"P{key}_dv" in data:
+            decal_f.append(data[f"P{key}_df"] + sum(len(x) for x in decal_v))
+            decal_v.append(data[f"P{key}_dv"] + shift + np.float32([0, 0, DECAL_LIFT]))
+    if decal_v:
+        items.append(("Linien und Schrift", np.vstack(decal_v), np.vstack(decal_f), COLOURS["black"]))
+    show_mesh(items, name=f"Weltkarte{args.tag}", smooth=True)
 
 
 if __name__ == "__main__":
