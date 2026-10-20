@@ -712,8 +712,8 @@ def schedule_batches(lo, hi, top):
 
 
 def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_offset=0.0, min_piece=1.0,
-               material_min=0.05, max_air=0.6, max_drop=0.35, batch_margin=0.1, cell=0.1,
-               bed=(256.0, 256.0), surface_z=None, final_min=0.0, layer_tops=None):
+               material_min=0.05, max_air=0.45, max_drop=0.35, batch_margin=0.1, cell=0.1,
+               bed=(256.0, 256.0), surface_z=None, min_pass=0.0, layer_tops=None):
     """Resample, lift onto the surface, check collisions, assign every piece to a pass. Returns an
     OverlayReport; ``rep.paths`` = (xyz [x, y, tip z, bead h], width, closed, batch index).
 
@@ -722,7 +722,8 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
     (and the beads of earlier passes). ``None`` = after the whole print. A point joins the first pass
     where its bead top (from the *finished* surface) is <= Z_k - ``batch_margin`` (nothing is printed
     above it later) and the toolhead model clears the material printed so far. Pieces of the last
-    pass (None) shorter than ``final_min`` mm in total are dropped again (not worth a tool change).
+    pass shorter than ``min_pass`` mm in total are dropped again (not worth two tool changes); they can
+    still go into a later pass.
     ``batches="auto"`` picks the heights from ``layer_tops``: every on-part point's window of layer tops
     at which it is printable (finished below it, toolhead clears the print so far) is found by checking
     each layer top, then ``schedule_batches`` picks the fewest heights hitting every window.
@@ -767,6 +768,7 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
         p["hit"] = np.zeros(len(p["seg"]), bool)
         p["hit_cone"] = np.zeros(len(p["seg"]), bool)
         p["hit_body"] = np.zeros(len(p["seg"]), bool)
+        p["air"] = np.zeros(len(p["seg"]), bool)
         polys.append(p)
     if isinstance(batches, str) and batches == "auto":
         xy = np.vstack([p["pts"][p["on"]] for p in polys] or [np.zeros((0, 2))])
@@ -797,6 +799,9 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
                 continue
             pts = p["pts"]
             tip = np.maximum(p["tip"], chk.contact(pts) + height + z_offset)     # earlier beads raise it
+            # G-code Z is linear between samples: at a layer step stay on the high side one sample longer,
+            # so the nozzle never cuts the step between two samples
+            tip = ndimage.maximum_filter1d(tip, 3, mode="wrap" if p["closed"] else "nearest")
             elig = np.ones(len(pts), bool) if zk is None else tip <= zk - batch_margin
             cone, body = chk.clearance(pts, tip)
             mid, tip_m = 0.5 * (pts[:-1] + pts[1:]), 0.5 * (tip[:-1] + tip[1:])
@@ -809,37 +814,88 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
             p["hit_cone"] |= cand & ~(cok[:-1] & cok[1:] & (cone_m >= tool.margin_cone))
             p["hit_body"] |= cand & ~(bok[:-1] & bok[1:] & (body_m >= tool.margin_body))
             seg_ok = cand & clear[:-1] & clear[1:] & clear_m
+            # bridge gaps <= 1 mm that only miss the margins (half the margins still clear): splitting a line
+            # there leaves two ends next to each other, worse than a few tenths of margin
+            soft = (cone >= 0.5 * tool.margin_cone) & (body >= 0.5 * tool.margin_body)
+            soft_m = (cone_m >= 0.5 * tool.margin_cone) & (body_m >= 0.5 * tool.margin_body)
+            soft_ok = cand & soft[:-1] & soft[1:] & soft_m
+            gaps = np.flatnonzero(np.diff(np.r_[0, (~seg_ok).astype(np.int8), 0]))
+            for a, b in zip(gaps[::2], gaps[1::2]):
+                if 0 < a and b < len(seg_ok) and soft_ok[a:b].all() and p["seg"][a:b].sum() <= 1.0:
+                    seg_ok[a:b] = True
             edges = np.flatnonzero(np.diff(np.r_[0, seg_ok.astype(np.int8), 0]))
             for a, b in zip(edges[::2], edges[1::2]):            # segments a..b-1, points a..b
                 if p["seg"][a:b].sum() >= min_piece:
                     pieces.append((pi, a, b, tip[a:b + 1], min(cone[a:b + 1].min(), cone_m[a:b].min()),
                                    min(body[a:b + 1].min(), body_m[a:b].min())))
         mm = sum(polys[pi]["seg"][a:b].sum() for pi, a, b, *_ in pieces)
-        if zk is None and k > 0 and mm < final_min:
+        if (zk is not None or k > 0) and mm < min_pass:
             pieces = []
+        tipk = {}
         cand = []
         for pi, a, b, tip, cmin, bmin in pieces:
             p = polys[pi]
-            p["batch"][a:b] = k
-            cand.append((np.column_stack([p["pts"][a:b + 1], tip]), p["w"],
-                         p["closed"] and a == 0 and b == len(p["seg"])))
-        new = {}
-        if cand:
+            tipk.setdefault(pi, np.full(len(p["pts"]), np.nan))[a:b + 1] = tip
+            cand.append((np.column_stack([p["pts"][a:b + 1], tip, np.arange(a, b + 1)]), p["w"],
+                         p["closed"] and a == 0 and b == len(p["seg"]), pi))
+        # drawing order; crossings ride on the earlier bead. Where that leaves more than max_air under the new
+        # bead (its nozzle face must clear a bead that is beside it, not under it), drop those points and
+        # stack again without them
+        final = []
+        for _ in range(5):
+            if not cand:
+                break
             ordered = order_paths(cand, start=start)
-            for xyz, w, closed in _stack_crossings(ordered, height, tool.tip_radius + 0.5 * ds):
-                tip = xyz[:, 2]
-                # bead height actually filled under the nozzle centre: on slopes / layer steps the tip rides
-                # on the high side, so extrude more (up to 2x) to fill the wedge below; over an earlier
-                # bead (raised by _stack_crossings) the filled height is the nominal one again
-                h_eff = np.clip(tip - hf.at(xyz[:, :2]), height, 2.0 * height)
-                h_eff[xyz[:, 3] > 0] = height
-                cone, body = chk.clearance(xyz[:, :2], tip)
-                rep.min_clear_cone = min(rep.min_clear_cone, float(cone.min()))
-                rep.min_clear_body = min(rep.min_clear_body, float(body.min()))
-                rep.paths.append((np.column_stack([xyz[:, :3], h_eff]), w, closed, k))
-                new.setdefault(w, []).append(np.column_stack([xyz[:-1, :2], xyz[1:, :2],
-                                                              np.maximum(xyz[:-1, 2], xyz[1:, 2])]))
-            start = ordered[-1][0][-1, :2]
+            stacked = _stack_crossings(ordered, height, tool.tip_radius + 0.5 * ds,
+                                       {pi: len(polys[pi]["pts"]) for pi in tipk}, ds)
+            final, nxt, bad_any, earlier = [], [], False, []
+            for xyz, w, closed, pi in stacked:
+                p = polys[pi]
+                sup = hf.at(xyz[:, :2]).astype(float)
+                if earlier:
+                    e = np.vstack(earlier)
+                    nb = cKDTree(e[:, :2]).query_ball_point(xyz[:, :2], 0.5 * w)
+                    sup = np.maximum(sup, [e[ix, 2].max() if ix else -np.inf for ix in nb])
+                earlier.append(_resample(xyz[:, :3], 0.1))
+                good = xyz[:, 2] - z_offset - height - sup <= max_air
+                final.append((xyz, w, closed, pi, sup))
+                if good.all():
+                    nxt.append((np.column_stack([xyz[:, :2], tipk[pi][xyz[:, 4].astype(int)], xyz[:, 4]]), w,
+                                closed, pi))
+                    continue
+                bad_any = True
+                idx = xyz[:, 4].astype(int)
+                sl = _seg_len(xyz)
+                okseg = good[:-1] & good[1:]
+                for i, j in zip(idx[:-1][~okseg], idx[1:][~okseg]):
+                    p["air"][min(i, j) if abs(i - j) == 1 else max(i, j)] = True
+                ed = np.flatnonzero(np.diff(np.r_[0, okseg.astype(np.int8), 0]))
+                for a, b in zip(ed[::2], ed[1::2]):
+                    if sl[a:b].sum() >= min_piece:
+                        nxt.append((np.column_stack([xyz[a:b + 1, :2], tipk[pi][idx[a:b + 1]], idx[a:b + 1]]),
+                                    w, False, pi))
+            if not bad_any:
+                break
+            cand = nxt
+        new = {}
+        for xyz, w, closed, pi, sup in final:
+            p = polys[pi]
+            idx = xyz[:, 4].astype(int)
+            for i, j in zip(idx[:-1], idx[1:]):
+                p["batch"][min(i, j) if abs(i - j) == 1 else max(i, j)] = k
+            tip = xyz[:, 2]
+            # bead height actually filled under the nozzle centre: on slopes / layer steps the tip rides on
+            # the high side, so extrude more (up to 2x) to fill the wedge below the support (the printed
+            # surface, or the bead it crosses)
+            h_eff = np.clip(tip - sup, height, 2.0 * height)
+            cone, body = chk.clearance(xyz[:, :2], tip)
+            rep.min_clear_cone = min(rep.min_clear_cone, float(cone.min()))
+            rep.min_clear_body = min(rep.min_clear_body, float(body.min()))
+            rep.paths.append((np.column_stack([xyz[:, :3], h_eff]), w, closed, k))
+            new.setdefault(w, []).append(np.column_stack([xyz[:-1, :2], xyz[1:, :2],
+                                                          np.maximum(xyz[:-1, 2], xyz[1:, 2])]))
+        if final:
+            start = final[-1][0][-1, :2]
         beads += [(w, np.vstack(v)) for w, v in new.items()]
         rep.checkers.append(chk)
         rep.batch_z.append(zk)
@@ -851,6 +907,8 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
         for a, b in zip(edges[::2], edges[1::2]):
             if (under[a:b + 1] <= material_min).mean() > 0.5:
                 why = "off_part"                     # mostly beside the part
+            elif p["air"][a:b].any():
+                why = "off_part"                     # would hang in the air beside a crossing bead
             elif p["hit"][a:b].any():
                 why = "collision"
             elif not on[a:b + 1].all():
@@ -878,11 +936,14 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
     return rep
 
 
-def _stack_crossings(paths, height, r_contact):
+def _stack_crossings(paths, height, r_contact, src_len=None, ds=0.25):
     """Paths [(xyz [x, y, tip], width, closed)] in drawing order. Where a path comes within its contact
     radius + the half width of an earlier path's bead (a crossing, or two strokes touching), its tip is
-    raised to ride on that bead: tip >= earlier tip + height. Returns [(xyz [x, y, tip, raised 0/1],
-    width, closed)]."""
+    raised to ride on that bead: tip >= earlier tip + height. Returns [(xyz [x, y, tip, raised 0/1, extra
+    columns of the input...], width, closed, extra tuple items...)].
+    ``src_len``: {source id: point count} when each path carries its source polyline id as 4th tuple item
+    and the point index along it as 4th xyz column: pieces of the same line that continue each other
+    (indices within the stacking radius, closed loops wrapping) are not stacked on each other."""
     n = [len(p[0]) for p in paths]
     tips = np.concatenate([p[0][:, 2] for p in paths]).astype(float)
     raised = np.zeros(len(tips))
@@ -892,6 +953,13 @@ def _stack_crossings(paths, height, r_contact):
         r = r_contact + 0.5 * max(p[1] for p in paths)
         pr = cKDTree(pts).query_pairs(r, output_type="ndarray")
         pr = pr[own[pr[:, 0]] != own[pr[:, 1]]]
+        if src_len is not None:
+            src = np.array([p[3] for p in paths])[own]
+            idx = np.concatenate([p[0][:, 3] for p in paths])
+            n_src = np.array([src_len[v] for v in src])
+            d = np.abs(idx[pr[:, 0]] - idx[pr[:, 1]])
+            d = np.minimum(d, n_src[pr[:, 0]] - 1 - d)                  # closed loops: last point = first
+            pr = pr[(src[pr[:, 0]] != src[pr[:, 1]]) | (d * ds > 2.0 * r)]
         early = np.where(own[pr[:, 0]] < own[pr[:, 1]], pr[:, 0], pr[:, 1])
         late = np.where(own[pr[:, 0]] < own[pr[:, 1]], pr[:, 1], pr[:, 0])
         o = np.argsort(own[late], kind="stable")
@@ -904,8 +972,8 @@ def _stack_crossings(paths, height, r_contact):
                 np.maximum.at(tips, la, tips[e] + height)
                 raised[la] = np.maximum(raised[la], (tips[la] > before + 1e-9).astype(float))
     out, a = [], 0
-    for (xyz, w, closed), k in zip(paths, n):
-        out.append((np.column_stack([xyz[:, :2], tips[a:a + k], raised[a:a + k]]), w, closed))
+    for (xyz, w, closed, *rest), k in zip(paths, n):
+        out.append((np.column_stack([xyz[:, :2], tips[a:a + k], raised[a:a + k], xyz[:, 3:]]), w, closed, *rest))
         a += k
     return out
 
@@ -955,7 +1023,7 @@ def order_paths(paths, start=(0.0, 0.0)):
         elif mode >= 2:
             k = mode - 2
             xyz = np.vstack([xyz[k:-1], xyz[:k + 1]])
-        out.append((xyz, w, bool(closed[bi])))
+        out.append((xyz, w, bool(closed[bi]), *paths[bi][3:4]))
         pos = xyz[-1, :2]
         alive[bi] = False
     return out
@@ -1302,8 +1370,8 @@ def _patch_slice_info(xml, plate, slot, cfg, add_m, add_g, t_add, layers, tray_i
 
 def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=4, width=0.45, height=0.25,
                 tool=None, speed=20.0, travel_speed=200.0, fan=0.3, nozzle_temp=None, accel=1000, ds=0.25,
-                z_offset=0.0, min_piece=1.0, colour=None, tray_id=None, cell=0.1, max_air=0.6, max_drop=None,
-                batches=None, batch_margin=0.1, final_min=5.0, retract=0.8, wipe=2.5, wipe_speed=30.0, z_hop=0.4,
+                z_offset=0.0, min_piece=1.0, colour=None, tray_id=None, cell=0.1, max_air=0.45, max_drop=None,
+                batches=None, batch_margin=0.1, min_pass=5.0, retract=0.8, wipe=2.5, wipe_speed=30.0, z_hop=0.4,
                 ramp=1.0, ramp_factor=0.5):
     """Add non-planar overlay passes in AMS slot `slot` (1-based) to plate `plate` of a sliced *.gcode.3mf
     and write the result to out_path. ``batches``: None = one pass after the print; "auto" = passes during
@@ -1345,7 +1413,7 @@ def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=4
         max_drop = float(cfg.get("layer_height", "0.2")) + 0.15
     rep = plan_paths(polylines, seg, tool, width, height, zs, ds, z_offset, min_piece, max_air=max_air,
                      max_drop=max_drop, batch_margin=batch_margin, cell=cell, bed=bed, surface_z=surface_z,
-                     final_min=final_min, layer_tops=tops)
+                     min_pass=min_pass, layer_tops=tops)
     rep.slot = slot
     if not rep.paths:
         raise ValueError("no overlay path survived the collision check: " + rep.summary())
@@ -1518,7 +1586,7 @@ def validate(gcode_3mf, plate=1, png=None, tool=None, report=None, height=None, 
         height = lh[0] if lh else (report.height if report else 0.25)
     bedp = [tuple(map(float, p.split("x"))) for p in cfg.get("printable_area", "0x0,256x256").split(",")]
     bed = (max(p[0] for p in bedp), max(p[1] for p in bedp))
-    paths, batch_of, pts_all, gaps, cones, bodies, tclear = [], [], [], [], [], [], []
+    paths, batch_of, pts_all, gaps, cones, bodies, tclear, gap_pts = [], [], [], [], [], [], [], []
     # bead_pts: x, y, top, line the bead exists from, end line of its pass
     bead_pts, last_hf, pass_z, wmax = [], None, [], 0.0
     for k, (a, b) in enumerate(zip(starts, ends)):
@@ -1547,14 +1615,14 @@ def validate(gcode_3mf, plate=1, png=None, tool=None, report=None, height=None, 
             nx_, ny_, nz = w.get("X", x), w.get("Y", y), w.get("Z", zc)
             if w.get("E", 0) > 0 and ("X" in w or "Y" in w):
                 if cur is None:
-                    cur = [(x, y, zc)]
-                cur.append((nx_, ny_, nz))
+                    cur = [(x, y, zc, 0.0)]
+                cur.append((nx_, ny_, nz, w["E"]))
             else:
                 if cur is not None and ("X" in w or "Y" in w or "Z" in w):
                     p = np.array(cur)
                     mine.append((p, w_now))
                     wmax = max(wmax, w_now)
-                    q = _resample(p, 0.1)
+                    q = _resample(p[:, :3], 0.1)
                     bead_pts.append(np.column_stack([q, np.full(len(q), i), np.full(len(q), b)]))
                     cur = None
                 travel_line[i] = ("X" in w or "Y" in w) and "E" not in w      # wipes are checked below
@@ -1563,8 +1631,29 @@ def validate(gcode_3mf, plate=1, png=None, tool=None, report=None, height=None, 
             raise ValueError(f"overlay pass {k + 1} ends while extruding")
         if not mine:
             continue
-        pts = np.vstack([_resample(p, 0.25) for p, _ in mine])
-        gaps.append(pts[:, 2] - height - hf.at(pts[:, :2]))
+        # air under the bead: nozzle tip - bead height extruded (from E) - support (printed surface, or a bead
+        # drawn earlier in this pass: crossings ride on it)
+        ms = re.search(r"slot (\d+)", lines[a])
+        fl = cfg_value(cfg, "filament_flow_ratio") if "filament_flow_ratio" in cfg else None
+        flow = float(fl[int(ms.group(1)) - 1]) if fl and ms else 1.0
+        earlier = []
+        for p, wd in mine:
+            xyz3 = p[:, :3]
+            ln3 = np.linalg.norm(np.diff(xyz3, axis=0), axis=1)
+            hseg = p[1:, 3] * FIL_AREA / flow / (wd * np.maximum(ln3, 1e-9))
+            q = [xyz3[j] + (xyz3[j + 1] - xyz3[j]) * t[:, None]
+                 for j in range(len(ln3)) for t in [np.linspace(0, 1, max(2, int(ln3[j] / 0.25) + 2))]]
+            hq = np.concatenate([np.full(max(2, int(ln3[j] / 0.25) + 2), hseg[j]) for j in range(len(ln3))])
+            q = np.vstack(q)
+            sup = hf.at(q[:, :2]).astype(float)
+            if earlier:
+                e = np.vstack(earlier)
+                nb = cKDTree(e[:, :2]).query_ball_point(q[:, :2], 0.5 * wd)
+                sup = np.maximum(sup, [e[ix, 2].max() if ix else -np.inf for ix in nb])
+            gaps.append(q[:, 2] - hq - sup)
+            gap_pts.append(q)
+            earlier.append(_resample(xyz3, 0.1))
+        pts = np.vstack([_resample(p[:, :3], 0.25) for p, _ in mine])
         c, bd = chk.clearance(pts[:, :2], pts[:, 2])
         cones.append(c)
         bodies.append(bd)
@@ -1574,7 +1663,7 @@ def validate(gcode_3mf, plate=1, png=None, tool=None, report=None, height=None, 
             tp, tz = txyz[sel], txyz[sel, 2]
             tclear.append(float((tz - (hf.at(tp[:, :2], chk.travel_z_exact) - tool.margin_travel)).min()))
         pts_all.append(pts)
-        paths += [p for p, _ in mine]
+        paths += [p[:, :3] for p, _ in mine]
         batch_of += [k] * len(mine)
     # every move after a bead was drawn (later paths of the same pass, travel, tool changes, later layers)
     # against that bead: nozzle tip within half a bead + tip radius of its centre line must be above its top
@@ -1627,6 +1716,7 @@ def validate(gcode_3mf, plate=1, png=None, tool=None, report=None, height=None, 
         "min_clear_cone": float(cone.min()), "min_clear_body": float(body.min()),
         "min_clear_travel": min(tclear) if tclear else float("nan"),
         "gap_min": float(gap.min()), "gap_max": float(gap.max()),
+        "gap_max_at": np.round(np.vstack(gap_pts)[int(np.argmax(gap))], 2).tolist(),
         "later_moves_min_clear": later_min, "later_moves_hits": later_hits,
         "same_pass_hits": own_hits, "hit_kinds": kinds,
         "slice_info_has_slot": bool(re.search(rf'<filament id="{tcs[-1] + 1 if tcs else 0}" ', si)),
