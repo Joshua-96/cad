@@ -359,14 +359,14 @@ def overlay_plate(k, src, dst, proj, name, local_bbox, inside, nozzle_temp):
     doc, polys, moved, lost = overlay_polylines(k, inside)
     assert np.allclose(doc["local_bbox"], local_bbox, atol=0.02), (doc["local_bbox"], local_bbox)
     # the project's build item transform places the mesh (the CLI keeps it); the sliced bbox in plate_1.json
-    # is that of the first layer, which is inset up to WELD_CHAMFER (1 mm) along seams: only a cross-check
+    # is that of the first layer, which is inset by WELD_CHAMFER along seams (more where a narrow tip is all chamfer): only a cross-check
     m = item_transforms(proj)[name]
     bb = object_bboxes(src, 1)[name]
     ib = np.r_[to_bed([[0, 0]], m)[0], to_bed([[local_bbox[2], local_bbox[3]]], m)[0]]
     dev = float(np.max(np.abs(np.array(bb) - ib)))
     inside_bb = bool(bb[0] >= ib[0] - 0.05 and bb[1] >= ib[1] - 0.05 and bb[2] <= ib[2] + 0.05
                      and bb[3] <= ib[3] + 0.05)
-    assert inside_bb and dev < 1.3, f"P{k:02d}: sliced bbox {bb} vs item {ib}"
+    assert inside_bb and dev < 5.0, f"P{k:02d}: sliced bbox {bb} vs item {ib}"
     polylines = [(to_bed(xy, m), None) for xy, _ in polys]
     tool = Toolhead()
     rep = add_overlay(src, dst, 1, polylines, slot=SLOT["black"], width=WIDTH, height=HEIGHT, tool=tool,
