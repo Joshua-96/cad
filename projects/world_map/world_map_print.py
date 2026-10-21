@@ -73,8 +73,12 @@ FLUSH, FLUSH_TO_BLACK, FLUSH_TO_WHITE = 280, 120, 400     # mm^3 per change (int
 # --- bed, prime tower ---------------------------------------------------------------------------------------
 BED = 256.0
 EDGE = 3.0                  # plate / tower distance from the bed edge
-TOWER_W, TOWER_D = 60.0, 60.0   # tower footprint incl. brim and ribs (measured on a slice, see TOWER_PAD)
-TOWER_PAD = (4.0, 4.0)      # brim / ribs around the wipe_tower_x/y rectangle (x, y), measured
+# Rib-wall tower (prime_tower_rib_wall): the slice of P22 printed it from wipe_tower_x/y - 0.6 / - 0.9 to
+# + 30.6 / + 29.3 incl. ribs and brim. The Bambu CLI only keeps the tower on these single-object plates (colours
+# from height ranges) with enable_wrapping_detection on (nozzle clumping check at layers 3 / 10 / 19 in the
+# wrapping zone at the back), so tower plates also keep the plate out of wrapping_exclude_area.
+TOWER_W, TOWER_D = 35.0, 35.0   # reserved footprint
+TOWER_PAD = (2.0, 2.5)      # wipe_tower_x/y inside the reserved footprint
 TOWER_GAP = 5.0             # tower to plate
 FRONT_LEFT = (25.0, 30.0)   # front-left corner kept clear (w, d)
 
@@ -166,6 +170,9 @@ def place(fp, bbox, cfg, tower=True):
         ys, xs = np.nonzero(fp)
         occ[np.clip(ys + int(oy), 0, n - 1), np.clip(xs + int(ox), 0, n - 1)] = True
         occ[np.clip(ys + int(oy) + 1, 0, n - 1), np.clip(xs + int(ox) + 1, 0, n - 1)] = True
+        if wz and occ[max(int(wz[1]) - 2, 0):int(math.ceil(wz[3])) + 2,
+                      max(int(wz[0]) - 2, 0):int(math.ceil(wz[2])) + 2].any():
+            continue                                                  # plate in the clumping check zone
         occ = ndimage.binary_dilation(occ, iterations=int(TOWER_GAP))
         e = int(EDGE)
         occ[:e], occ[-e:], occ[:, :e], occ[:, -e:] = True, True, True, True
@@ -222,6 +229,7 @@ def project_settings(info, meta, tower):
     cfg["wall_generator"] = "arachne"
     cfg["layer_height"] = str(meta["layer_ranges"][-2][1])           # fine layer (ranges cover everything)
     cfg["enable_prime_tower"] = "1" if tower else "0"
+    cfg["enable_wrapping_detection"] = "1" if tower else "0"      # else the CLI drops the tower
     if tower:
         cfg["wipe_tower_x"], cfg["wipe_tower_y"] = [f"{tower[0]:.1f}"], [f"{tower[1]:.1f}"]
     return cfg
@@ -342,12 +350,15 @@ def overlay_polylines(k, inside):
 def overlay_plate(k, src, dst, proj, name, local_bbox, inside, nozzle_temp):
     doc, polys, moved, lost = overlay_polylines(k, inside)
     assert np.allclose(doc["local_bbox"], local_bbox, atol=0.02), (doc["local_bbox"], local_bbox)
+    # the project's build item transform places the mesh (the CLI keeps it); the sliced bbox in plate_1.json
+    # is that of the first layer, which is inset up to WELD_CHAMFER (1 mm) along seams: only a cross-check
+    m = item_transforms(proj)[name]
     bb = object_bboxes(src, 1)[name]
-    m = placement_from_bbox(local_bbox, bb)
-    m_item = item_transforms(proj)[name]
-    corners = [[0, 0], [local_bbox[2], local_bbox[3]]]
-    dev = float(np.abs(to_bed(corners, m) - to_bed(corners, m_item)).max())
-    assert dev < 0.05, f"P{k:02d}: bbox placement vs item transform {dev:.3f} mm"
+    ib = np.r_[to_bed([[0, 0]], m)[0], to_bed([[local_bbox[2], local_bbox[3]]], m)[0]]
+    dev = float(np.max(np.abs(np.array(bb) - ib)))
+    inside_bb = bool(bb[0] >= ib[0] - 0.05 and bb[1] >= ib[1] - 0.05 and bb[2] <= ib[2] + 0.05
+                     and bb[3] <= ib[3] + 0.05)
+    assert inside_bb and dev < 1.3, f"P{k:02d}: sliced bbox {bb} vs item {ib}"
     polylines = [(to_bed(xy, m), None) for xy, _ in polys]
     tool = Toolhead()
     rep = add_overlay(src, dst, 1, polylines, slot=SLOT["black"], width=WIDTH, height=HEIGHT, tool=tool,
