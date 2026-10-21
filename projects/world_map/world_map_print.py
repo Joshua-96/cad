@@ -1,27 +1,31 @@
-"""Slice all world map plates (world_map.py --black-mode overlay) into one ready-to-print multi-plate file.
+"""Slice all world map plates (world_map.py --black-mode overlay) into one ready-to-print multi-plate file,
+several plates per print bed (bed plan: world_map_beds.py -> exports/druck/beds.json).
 
-Per plate:
-1. project 3MF (exports/druck/3mf/Pkk.3mf): the plate mesh, no black modifiers, 5 filaments in AMS order
-   1 black, 2 brown, 3 green, 4 blue, 5 white (blue plates use 1-4, white plates 1, 2, 3, 5). Colour and
-   layer height per height range via layer_config_ranges: 0.28 mm in the base (up to Z_SPLIT), 0.08 mm
-   in the relief, 0.12 mm above Z_MID (layer_ranges of plates_overlay.json), colours from the plate's
-   colour_ranges. Prime tower on a free spot of the bed (real footprint, front-left corner and the
-   wrapping detection zone kept clear); the plate is moved off centre if that makes room; no tower if
-   nothing fits.
+Per bed (Bkk; a bed with one plate keeps the per-plate files Pkk and is copied to Bkk at the end):
+1. project 3MF (exports/druck/3mf/Bkk.3mf): one object per plate (mesh rotated as planned, no black
+   modifiers), 5 filaments in AMS order 1 black, 2 brown, 3 green, 4 blue, 5 white (blue plates use 1-4,
+   white plates 1, 2, 3, 5). Colour and layer height per height range via layer_config_ranges, the same
+   ranges for every object (global heights): 0.28 mm in the base (up to Z_SPLIT), 0.08 mm in the relief,
+   0.12 mm above Z_MID (layer_ranges of plates_overlay.json), colours from the colour set's colour_ranges.
+   One prime tower per bed (as planned; a one-plate bed: place(), or the planner's rotation when only that
+   leaves room); a tower bed keeps the wrapping detection zone clear (the CLI only keeps the tower with
+   enable_wrapping_detection on). High lakes on blue-set plates: blue modifier part per object.
 2. sliced with the Bambu Studio CLI (bambu_slice.slice_one, PLA Matte P2S preset, GFA01) ->
-   exports/druck/sliced/Pkk.gcode.3mf.
-3. black overlay (gcode_overlay.add_overlay, filament 1, passes during the print) from
-   exports/overlay_lines_overlay/Pkk.json; seam and outline lines are moved inward by half the bead
-   (+ SEAM_MARGIN) so the bead lies on this plate. validate(): later_moves_hits must be 0.
-   -> exports/fertig/einzeln/Pkk.gcode.3mf, renders/druck/Pkk_validation.png
-4. all plates merged -> exports/fertig/Weltkarte_alle.gcode.3mf (plate names "P01 Kanada" ...), checked:
-   no <item in the model, every plate's md5, filaments per plate in slice_info.
-   Summary: exports/fertig/Weltkarte_alle.json
+   exports/druck/sliced/Bkk.gcode.3mf.
+3. black overlay of all plates on the bed in one go (gcode_overlay.add_overlay, filament 1, shared passes
+   during the print) from exports/overlay_lines_overlay/Pkk.json, each plate's lines rotated and placed with
+   its object's build transform; seam and outline lines are moved inward by half the bead (+ SEAM_MARGIN) so
+   the bead lies on the plate. validate() over the whole bed: later_moves_hits must be 0.
+   -> exports/fertig/einzeln/Bkk.gcode.3mf, renders/druck/Bkk_validation.png
+4. all beds merged -> exports/fertig/Weltkarte_alle.gcode.3mf (plate names "B01 P02 Groenland + ..."),
+   checked: no <item in the model, every plate's md5, filaments per plate in slice_info.
+   Summary: exports/druck/summary.json; table per bed.
 
-python world_map_print.py [--plates 1,9] [--stage project,slice,overlay,merge] [--force]
+python world_map_print.py [--beds 1,9] [--stage project,slice,overlay,merge] [--force]
                           [--nozzle-temp 210 | --nozzle-temp 9=210,10=205]
---nozzle-temp: overlay nozzle temperature, one value for all plates or per plate (default: NOZZLE_TEMP,
-None = the slicer's temperature). Stages reuse existing results unless --force.
+--nozzle-temp: overlay nozzle temperature, one value for all plates or per plate (a bed uses the first
+plate's value; default: NOZZLE_TEMP, None = the slicer's temperature). Stages reuse existing results unless
+--force.
 """
 import argparse
 import glob
@@ -632,8 +636,17 @@ def main():
                 o = objs[0]
                 fp = footprint_grid(o["inside"], o["bbox"])
                 offset, tower = place(fp, o["bbox"], tcfg, tower=need_tower)
+                rot = 0
+                if need_tower and tower is None:             # no room unrotated: the nester's rotations
+                    import world_map_beds as wb
+                    shp, nt, _ = wb.load_shapes([o["k"]])
+                    nb = wb.try_bed((o["k"],), shp, nt, wrap_zone(tcfg), tries=40)
+                    if nb and nb["tower"]:
+                        rot, offset, tower = nb["plates"][0]["rot"], (nb["plates"][0]["x"], nb["plates"][0]["y"]), \
+                            tuple(nb["tower"])
+                        objs[0] = o = plate_obj(d, meta, o["k"], rot)
                 offsets = [offset]
-                bed["plates"][0].update({"rot": 0, "x": offset[0], "y": offset[1]})
+                bed["plates"][0].update({"rot": rot, "x": offset[0], "y": offset[1]})
                 bed["tower"] = tower
             else:
                 offsets = [(p["x"], p["y"]) for p in bed["plates"]]

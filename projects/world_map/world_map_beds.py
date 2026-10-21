@@ -7,12 +7,15 @@ gets one prime tower (TOWER_W x TOWER_D, TOWER_GAP to the plates, not in the fro
 keeps its plates out of the wrapping detection zone (the Bambu CLI only keeps the tower with
 enable_wrapping_detection on).
 
-Search: a set of plates fits a bed if a bottom-left placement (several item orders, rotation choices and
-placement rules, randomised restarts) finds room for all plates and the tower. Feasible sets are built up
-level by level (every subset of a feasible set is feasible), then the minimum number of beds is an exact
-set partition over them; ties prefer fewer plates alone on a bed.
+Search: try_bed places a set of plates greedily (largest first, every rotation, bottom-left / left-bottom /
+right-bottom / most-contact positions, the tower first or last, randomised restarts); try_bed_dfs backtracks
+over rotations and corner positions with a fits-anywhere lookahead. nest(): first-fit decreasing over
+randomised orders, then tries to empty the emptiest bed into the others; feasible sets are memoised (every
+subset of a feasible set is feasible, area bound first). The area bound is far below what the plate
+shapes allow (long strips and crescents), so the result is checked by extra focused searches.
 
 python world_map_beds.py            -> exports/druck/beds.json, renders/druck/beds.png
+python world_map_beds.py --render   -> renders/druck/beds.png from beds.json (as sliced)
 """
 import itertools
 import json
@@ -273,6 +276,104 @@ def load_shapes(ids=None):
     return shapes, needs_tower, sets
 
 
+def _corner_picks(free):
+    """Distinct free positions nearest the four corners (bottom-left, bottom-right, top-left, top-right, each
+    along y first and along x first)."""
+    yy, xx = np.nonzero(free)
+    if not len(yy):
+        return []
+    out = []
+    for keys in ((xx, yy), (yy, xx), (-xx, yy), (yy, -xx), (xx, -yy), (-yy, xx), (-xx, -yy), (-yy, -xx)):
+        i = np.lexsort(keys)[0]
+        pos = (int(xx[i]), int(yy[i]))
+        if pos not in out:
+            out.append(pos)
+    return out
+
+
+def _copy(bed):
+    b = Bed.__new__(Bed)
+    b.wz, b.tower_needed, b.tower = bed.wz, bed.tower_needed, bed.tower
+    b.occ, b.block, b.tblock = bed.occ.copy(), bed.block.copy(), bed.tblock.copy()
+    b.items = list(bed.items)
+    return b
+
+
+def _contact_at(block, fp, ox, oy):
+    """Blocked cells (others' gap zones, bed edge) within CONTACT cells of fp placed at (ox, oy)."""
+    r = CONTACT
+    key = ("contact", fp.shape, fp.tobytes())
+    if key not in _DIL_CACHE:
+        _DIL_CACHE[key] = ndimage.binary_dilation(np.pad(fp, r), _disk(r + 0.5))
+    g = _DIL_CACHE[key]
+    pad = np.pad(block, r, constant_values=True)
+    return int((pad[oy:oy + g.shape[0], ox:ox + g.shape[1]] & g).sum())
+
+
+def try_bed_dfs(keys, shapes, needs_tower, wz, budget=300):
+    """Depth-first placement (largest plate first; every rotation at the free positions nearest the bed corners,
+    most contact first), pruned when a remaining plate no longer fits anywhere; at most `budget` nodes.
+    The tower goes first, at one of its corner positions. Returns a placement like try_bed, or None."""
+    tower = any(needs_tower[k] for k in keys)
+    order = sorted(keys, key=lambda k: -shapes[k][0][0].sum())
+    nodes, lim = [0], [budget]
+    tw, td = int(math.ceil(wp.TOWER_W / STEP)), int(math.ceil(wp.TOWER_D / STEP))
+
+    def fits_somewhere(bed, rest):
+        for k in rest:
+            if not any(_free(bed.block, shapes[k][r][0]).any() for r in range(4)):
+                return False
+        return True
+
+    def dfs(bed, i):
+        if i == len(order):
+            return bed
+        nodes[0] += 1
+        if nodes[0] > lim[0]:
+            return None
+        k = order[i]
+        kids = []
+        for r in range(4):
+            fp = shapes[k][r][0]
+            free = _free(bed.block, fp)
+            for ox, oy in _corner_picks(free):
+                kids.append((-_contact_at(bed.block, fp, ox, oy) / fp.sum(), r, ox, oy))
+        kids.sort()
+        for _, r, ox, oy in kids:
+            b = _copy(bed)
+            b.put(k, r, shapes[k][r][0], ox, oy)
+            if not fits_somewhere(b, order[i + 1:]):
+                continue
+            res = dfs(b, i + 1)
+            if res is not None:
+                return res
+            if nodes[0] > lim[0]:
+                return None
+        return None
+
+    starts = []
+    base = Bed(wz, tower)
+    if tower:
+        free = _free(base.tblock, np.ones((td, tw), bool))
+        for ox, oy in _corner_picks(free)[::2]:                 # one position per corner
+            b = _copy(base)
+            b.tower = (ox * STEP + wp.TOWER_PAD[0], oy * STEP + wp.TOWER_PAD[1])
+            _or_at(b.block, _dilated(np.ones((td, tw), bool), "tower"), ox, oy, DIL_R["tower"])
+            b.tblock[oy:oy + td, ox:ox + tw] = True
+            starts.append(b)
+    else:
+        starts.append(base)
+    per = max(budget // max(len(starts), 1), 20)
+    for b in starts:
+        nodes[0] = 0
+        lim[0] = per
+        res = dfs(b, 0) if fits_somewhere(b, order) else None
+        if res is not None:
+            return {"plates": [{"plate": it[0], "rot": it[1], "x": it[2], "y": it[3]} for it in res.items],
+                    "tower": res.tower}
+    return None
+
+
 TOWER_AREA = (wp.TOWER_W + wp.TOWER_GAP) * (wp.TOWER_D + wp.TOWER_GAP)
 
 
@@ -395,6 +496,11 @@ def render(beds, shapes, path=BEDS_PNG):
 def main():
     t0 = time.time()
     shapes, needs_tower, sets = load_shapes()
+    if "--render" in sys.argv:                       # bed plan as sliced (beds.json after world_map_print.py)
+        with open(BEDS_JSON, encoding="utf-8") as fh:
+            render(json.load(fh)["beds"], shapes)
+        print(BEDS_PNG)
+        return
     with open(wp.TEMPLATE, encoding="utf-8") as fh:
         wz = wp.wrap_zone(json.load(fh))
     beds = nest(shapes, needs_tower, sets, wz)
