@@ -1040,25 +1040,35 @@ def _stack_crossings(paths, height, r_contact, src_len=None, ds=0.25):
         pts = np.vstack([p[0][:, :2] for p in paths])
         own = np.repeat(np.arange(len(paths)), n)
         r = r_contact + 0.5 * max(p[1] for p in paths)
-        pr = cKDTree(pts).query_pairs(r, output_type="ndarray")
+        # pairs out to r + ds/2: a continuation piece is lifted to the top of the piece before it (no stacking)
+        # where a point of its polyline (linear between samples ds apart) comes within r - ds/2 of that bead
+        pr = cKDTree(pts).query_pairs(r + 0.5 * ds, output_type="ndarray")
         pr = pr[own[pr[:, 0]] != own[pr[:, 1]]]
+        add = np.full(len(pr), height)
         if src_len is not None:
             src = np.array([p[3] for p in paths])[own]
             idx = np.concatenate([p[0][:, 3] for p in paths])
             n_src = np.array([src_len[v] for v in src])
             d = np.abs(idx[pr[:, 0]] - idx[pr[:, 1]])
             d = np.minimum(d, n_src[pr[:, 0]] - 1 - d)                  # closed loops: last point = first
-            pr = pr[(src[pr[:, 0]] != src[pr[:, 1]]) | (d * ds > 2.0 * r)]
+            cont = (src[pr[:, 0]] == src[pr[:, 1]]) & (d * ds <= 2.0 * r)
+            add[cont] = 0.0
+        else:
+            cont = np.zeros(len(pr), bool)
+        near = np.linalg.norm(pts[pr[:, 0]] - pts[pr[:, 1]], axis=1) <= r
+        keep = cont | near
+        pr, add = pr[keep], add[keep]
         early = np.where(own[pr[:, 0]] < own[pr[:, 1]], pr[:, 0], pr[:, 1])
         late = np.where(own[pr[:, 0]] < own[pr[:, 1]], pr[:, 1], pr[:, 0])
         o = np.argsort(own[late], kind="stable")
-        early, late = early[o], late[o]
+        early, late, add = early[o], late[o], add[o]
         bounds = np.searchsorted(own[late], np.arange(len(paths) + 1))
         for m in range(1, len(paths)):                       # earlier paths are final when m is processed
-            e, la = early[bounds[m]:bounds[m + 1]], late[bounds[m]:bounds[m + 1]]
+            sl = slice(bounds[m], bounds[m + 1])
+            e, la = early[sl], late[sl]
             if len(la):
                 before = tips[la].copy()
-                np.maximum.at(tips, la, tips[e] + height)
+                np.maximum.at(tips, la, tips[e] + add[sl])
                 raised[la] = np.maximum(raised[la], (tips[la] > before + 1e-9).astype(float))
     out, a = [], 0
     for (xyz, w, closed, *rest), k in zip(paths, n):
@@ -1429,6 +1439,10 @@ def _wipe_path(xyz, closed, length, r):
     q = _resample(xyz, 0.05)
     d = np.hypot(wp[:, None, 0] - q[None, :, 0], wp[:, None, 1] - q[None, :, 1])
     wp[:, 2] = np.maximum(wp[:, 2], np.where(d <= r + 0.25, q[None, :, 2], -np.inf).max(axis=1))   # + half step
+    # every point of a wipe segment is within half a step of one of its ends: both ends at the higher of the
+    # two lifts, so the straight move between them never dips below a bead top
+    wp[1:, 2] = np.maximum(wp[1:, 2], wp[:-1, 2])
+    wp[:-1, 2] = np.maximum(wp[:-1, 2], wp[1:, 2].copy())
     return wp
 
 
