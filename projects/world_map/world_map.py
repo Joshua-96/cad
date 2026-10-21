@@ -91,9 +91,10 @@ GROOVE_DEPTH = 0.4
 BLACK_MAX_Z = None      # hybrid: inlay where the surface is <= this (None: top of the lowland band)
 LINE_KINDS = {1: "seam", 2: "border", 3: "lake", 4: "outline", 5: "graticule", 6: "text"}
 CONDENSE = 0.78         # horizontal scale of the (wide) Hershey letters
-NAME_CAPS = (7.0, 6.0, 5.0, 4.0, 3.5, 3.0)   # cap heights (mm), largest that fits wins
-CODE_CAPS = (5.0, 4.0, 3.5, 3.0)             # ISO alpha-3, then alpha-2 (codes may cross river grooves)
-CODE2_CAPS = (4.0, 3.5, 3.0, 2.5)
+NAME_CAPS = (7.0, 6.0, 5.0, 4.0, 3.5)   # cap heights (mm), largest that fits wins; min 3.5 (overlay test:
+#   below that the nozzle tip rides over neighbouring strokes), a label that does not fit is left out
+CODE_CAPS = (5.0, 4.0, 3.5)                  # ISO alpha-3, then alpha-2 (codes may cross river grooves)
+CODE2_CAPS = (4.0, 3.5)
 STEEP = 0.5             # mm height range in a ~1.5 mm window counts as steep (text would break up)
 STEEP_WIN = int(round(1.5 / CELL)) | 1
 STEEP_COST = 0.5        # mm of extra distance per % steep cells under a label
