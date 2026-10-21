@@ -87,6 +87,16 @@ LAKE_BLUE = 0.6         # mm: depth of the blue lake modifier below a high lake'
 LAKE_MIN_AREA = 8.0     # mm^2 after LAKE_CLOSE / LAKE_OPEN (smaller lakes would be specks / pin holes)
 LAKE_CLOSE = 3          # cells: per lake closing (the arms of a lake district merge into one clean shape)
 LAKE_OPEN = 2           # cells: opening (narrower than ~1 mm: left out, a pit that narrow does not print)
+# real surface elevation (m) of the lakes the map keeps: the DEM cannot give it (shore rings in rift valleys
+# read 300-500 m too high, ETOPO1 has bathymetry under some lakes). Unlisted lakes: median of the shore ring.
+LAKE_SURFACE_M = {"Lake Ladoga": 5, "Lake Erie": 174, "Lake Malawi": 500, "Lake Victoria": 1134, "Lake Baikal": 456,
+                  "Lake Winnipeg": 217, "Great Slave Lake": 156, "Lake Ontario": 75, "Great Bear Lake": 156,
+                  "Lago de Nicaragua": 32, "Lago Titicaca": 3812, "Cedar Lake": 253, "Lake Onega": 33,
+                  "Lake Michigan": 176, "Lake Superior": 183, "Lake Huron": 176, "Lake Balkhash": 342,
+                  "Lake Tanganyika": 773, "Lake Saimaa": 76, "Päijänne": 78, "Represa de Sobradinho": 392,
+                  "Lake Volta": 85, "Bratsk Reservoir": 402, "Vilyuy Reservoir": 245, "Lake Eyre North": -15,
+                  "Vänern": 44, "Issyk-Kul": 1607, "Lake of the Woods": 323, "Lake Winnipegosis": 254,
+                  "Rybinsk Reservoir": 102, "Smallwood Reservoir": 471}
 LAKE_MIN_AREA_PLAN = 3.0   # mm^2: lakes the partition keeps its seams out of (unchanged, same plates)
 RIVER_DEPTH = 0.5       # groove depth
 RIVER_MAX_RANK = 4      # Natural Earth scalerank <= this
@@ -349,11 +359,16 @@ def cell_heights(land, elev, lakes, rivers):
     z = np.where(land, elev_to_z(elev), OCEAN_T)
     low = np.full(z.shape, np.inf)
     levels = {}
+    names = {i: ft["properties"].get("name") or "" for i, ft in enumerate(load_features("ne_50m_lakes.geojson"), 1)}
     for lid in np.unique(lakes[lakes > 0]):
         m = lakes == lid
         shore = ndimage.binary_dilation(m, iterations=2) & ~m & land & (lakes == 0)
         lvl = float(np.median(z[shore])) if shore.any() else BASE
-        e = float(np.median(elev[shore])) if shore.any() else 0.0
+        e = LAKE_SURFACE_M.get(names.get(int(lid), ""))
+        if e is None:
+            e = float(np.median(elev[shore])) if shore.any() else 0.0
+            print(f"lake {lid} {names.get(int(lid), '')}: no surface elevation listed, shore median {e:.0f} m")
+        e = float(e)
         z[m] = lvl
         low[m] = OCEAN_T if e < LAKE_HIGH else lvl - LAKE_RECESS
         levels[int(lid)] = (e, lvl, float(low[m][0]), float(m.sum() * CELL * CELL))
