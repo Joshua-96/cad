@@ -247,30 +247,62 @@ CONTENT_TYPES = ('<?xml version="1.0" encoding="UTF-8"?>\n'
                  ' <Default Extension="png" ContentType="image/png"/>\n</Types>\n')
 
 
-def write_project(path, k, info, meta, v, f, offset, tower):
-    obj_name, plate_name = f"P{k:02d}", escape(info["name"])
-    e = np.sort(np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
-    _, cnt = np.unique(e, axis=0, return_counts=True)
-    assert (cnt == 2).all(), f"{obj_name}: mesh not watertight"
-    assert abs(v[:, 2].min()) < 1e-4, f"{obj_name}: mesh does not start at z 0"
+def _mesh_obj(oid, v, f):
     import io
     buf = io.StringIO()
     np.savetxt(buf, v, fmt='<vertex x="%.4f" y="%.4f" z="%.4f"/>')
     np.savetxt(buf, f, fmt='<triangle v1="%d" v2="%d" v3="%d"/>')
     body = buf.getvalue()
     split = body.index("<triangle")
+    return (f' <object id="{oid}" p:UUID="{uuid.uuid4()}" type="model">\n  <mesh>\n   <vertices>\n{body[:split]}'
+            f'   </vertices>\n   <triangles>\n{body[split:]}   </triangles>\n  </mesh>\n </object>\n')
+
+
+def _watertight(f):
+    e = np.sort(np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
+    _, cnt = np.unique(e, axis=0, return_counts=True)
+    return bool((cnt == 2).all())
+
+
+def lake_modifier(d, meta, k):
+    """Blue lake modifier (high lakes on blue-set plates, world_map.lake_modifier) in the plate-local frame of
+    plate_frame, or None."""
+    if f"P{k}_bv" not in d:
+        return None
+    M = np.array(meta["plates"][str(k)]["bed_transform"])
+    lo = (d[f"P{k}_v"][:, :2].astype(np.float64) @ M[:, :2].T + M[:, 2]).min(0)
+    bv = d[f"P{k}_bv"].astype(np.float64)
+    return np.column_stack([bv[:, :2] @ M[:, :2].T + M[:, 2] - lo, bv[:, 2]]), d[f"P{k}_bf"]
+
+
+def write_project(path, k, info, meta, v, f, offset, tower, lake=None):
+    """lake: (verts, faces) of the blue lake modifier (plate-local, extruder = blue slot) or None."""
+    obj_name, plate_name = f"P{k:02d}", escape(info["name"])
+    assert _watertight(f), f"{obj_name}: mesh not watertight"
+    assert abs(v[:, 2].min()) < 1e-4, f"{obj_name}: mesh does not start at z 0"
+    meshes = _mesh_obj(1, v, f)
+    lake_comp = lake_part = ""
+    if lake is not None:
+        assert _watertight(lake[1]), f"{obj_name}: lake modifier not watertight"
+        meshes += _mesh_obj(3, *lake)
+        lake_comp = (f'    <component p:path="/3D/Objects/object_1.model" objectid="3" p:UUID="{uuid.uuid4()}" '
+                     'transform="1 0 0 0 1 0 0 0 1 0 0 0"/>\n')
+        lake_part = ('    <part id="3" subtype="modifier_part">\n      <metadata key="name" value="Seen blau"/>\n'
+                     '      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>\n'
+                     f'      <metadata key="extruder" value="{SLOT["blue"]}"/>\n'
+                     f'      <mesh_stat face_count="{len(lake[1])}" edges_fixed="0" degenerate_facets="0" '
+                     'facets_removed="0" facets_reversed="0" backwards_edges="0"/>\n    </part>\n')
     obj = (f'<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" {NS}>\n'
-           ' <metadata name="BambuStudio:3mfVersion">1</metadata>\n <resources>\n'
-           f' <object id="1" p:UUID="{uuid.uuid4()}" type="model">\n  <mesh>\n   <vertices>\n{body[:split]}'
-           f'   </vertices>\n   <triangles>\n{body[split:]}   </triangles>\n  </mesh>\n </object>\n'
-           ' </resources>\n <build/>\n</model>\n')
+           ' <metadata name="BambuStudio:3mfVersion">1</metadata>\n <resources>\n' + meshes
+           + ' </resources>\n <build/>\n</model>\n')
     model = (f'<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" {NS}>\n'
              f' <metadata name="Application">{bambu_slice_app()}</metadata>\n'
              ' <metadata name="BambuStudio:3mfVersion">1</metadata>\n'
              f' <metadata name="Title">{plate_name}</metadata>\n <resources>\n'
              f'  <object id="2" p:UUID="{uuid.uuid4()}" type="model">\n   <components>\n'
              f'    <component p:path="/3D/Objects/object_1.model" objectid="1" p:UUID="{uuid.uuid4()}" '
-             'transform="1 0 0 0 1 0 0 0 1 0 0 0"/>\n   </components>\n  </object>\n </resources>\n <build>\n'
+             'transform="1 0 0 0 1 0 0 0 1 0 0 0"/>\n' + lake_comp
+             + '   </components>\n  </object>\n </resources>\n <build>\n'
              f'  <item objectid="2" p:UUID="{uuid.uuid4()}" '
              f'transform="1 0 0 0 1 0 0 0 1 {offset[0]:.3f} {offset[1]:.3f} 0" printable="1"/>\n'
              ' </build>\n</model>\n')
@@ -283,7 +315,7 @@ def write_project(path, k, info, meta, v, f, offset, tower):
                 '      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>\n'
                 f'      <metadata key="extruder" value="{base_ext}"/>\n'
                 f'      <mesh_stat face_count="{len(f)}" edges_fixed="0" degenerate_facets="0" facets_removed="0" '
-                'facets_reversed="0" backwards_edges="0"/>\n    </part>\n  </object>\n'
+                'facets_reversed="0" backwards_edges="0"/>\n    </part>\n' + lake_part + '  </object>\n'
                 '  <plate>\n    <metadata key="plater_id" value="1"/>\n'
                 f'    <metadata key="plater_name" value="{plate_name}"/>\n'
                 '    <metadata key="locked" value="false"/>\n    <metadata key="filament_map_mode" value="Manual"/>\n'
@@ -326,6 +358,8 @@ def overlay_polylines(k, inside):
     for p in doc["polylines"]:
         xy = np.asarray(p["xy"], float)
         if len(xy) < 2:
+            continue
+        if p["kind"] == "lake":                      # no lake outlines (lakes are pits / blue)
             continue
         if p["kind"] == "text":
             out.append((xy, p["kind"]))
@@ -389,6 +423,26 @@ def slice_info(path, plate=1):
     return secs, fil
 
 
+def lake_changes(path, ocean_t, plate=1):
+    """Tool changes in the slicer's G-code (before the overlay) and how many of them change into or out of
+    the blue slot above the ocean surface: those come from the blue lake modifier."""
+    with zipfile.ZipFile(path) as z:
+        g = z.read(f"Metadata/plate_{plate}.gcode").decode()
+    z_now, cur, n, lake = 0.0, None, 0, 0
+    blue = SLOT["blue"] - 1
+    for ln in g.splitlines():
+        if ln.startswith("; Z_HEIGHT:"):
+            z_now = float(ln.split(":")[1])
+        elif re.fullmatch(r"T([0-9]{1,2}) *", ln):
+            t = int(ln[1:])
+            if cur is not None and t != cur:
+                n += 1
+                if z_now > ocean_t + 1e-3 and blue in (t, cur):
+                    lake += 1
+            cur = t
+    return n, lake
+
+
 def set_plate_name(path, name):
     """plater_name in the sliced file's plate block (the CLI may drop it)."""
     tmp = path + ".tmp"
@@ -426,6 +480,31 @@ def check_merged(path, n, expect):
         if ids != expect[i - 1]:
             out["filament_mismatch"].append((i, ids, expect[i - 1]))
     return out
+
+
+def save_summary(path, entries):
+    """Merge `entries` into summary.json (re-read under a lock file: several runs for different plates may
+    write it at the same time). Returns the merged summary."""
+    lock = path + ".lock"
+    for _ in range(600):
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except FileExistsError:
+            time.sleep(0.1)
+    else:
+        fd = None                                    # stale lock: write anyway
+    try:
+        cur = json.load(open(path, encoding="utf-8")) if os.path.exists(path) else {}
+        cur.update(json.loads(json.dumps(entries, default=float)))
+        with open(path + ".tmp", "w", encoding="utf-8") as fh:
+            json.dump(cur, fh, indent=1, ensure_ascii=False, default=float)
+        os.replace(path + ".tmp", path)
+        return cur
+    finally:
+        if fd is not None:
+            os.close(fd)
+            os.remove(lock)
 
 
 # --- main ----------------------------------------------------------------------------------------------------------
@@ -466,6 +545,7 @@ def main():
         key = f"P{k:02d}"
         info, v, f, bbox, inside = plate_frame(d, meta, k)
         s = summary.setdefault(key, {"name": info["name"], "set": info["set"]})
+        s["lakes"] = info.get("lakes", [])
         proj = os.path.join(PROJ, f"{key}.3mf")
         sliced = os.path.join(SLICED, f"{key}.gcode.3mf")
         final = os.path.join(SINGLE, f"{key}.gcode.3mf")
@@ -473,7 +553,7 @@ def main():
             fp = footprint_grid(inside, bbox)
             n_col = sum(c[0] < info["max_z"] - 1e-6 for c in info["colour_ranges"])
             offset, tower = place(fp, bbox, tcfg, tower=n_col > 1)          # one colour: no tower needed
-            rng = write_project(proj, k, info, meta, v, f, offset, tower)
+            rng = write_project(proj, k, info, meta, v, f, offset, tower, lake_modifier(d, meta, k))
             plans.append((key, fp, offset, tower))
             s.update({"offset": offset, "tower": tower, "size": [bbox[2], bbox[3]], "colours": n_col,
                       "tower_note": "" if tower else "one colour" if n_col < 2 else "no room",
@@ -488,6 +568,7 @@ def main():
             s["slice"] = {"filaments": {int(x["id"]): [x["main_used_g"], x["total_used_g"]] for x in fl}}
             secs, _ = slice_info(sliced)
             s["slice"]["time_s"] = secs
+            s["slice"]["toolchanges"], s["slice"]["lake_changes"] = lake_changes(sliced, meta["ocean_t"])
             print(f"{key}: sliced {secs / 3600:.2f} h, "
                   + ", ".join(f"F{x['id']} {x['main_used_g']:.0f}/{x['total_used_g']:.0f} g" for x in fl), flush=True)
         if "overlay" in stages and (a.force or not os.path.exists(final)):
@@ -509,8 +590,7 @@ def main():
                   f"{vinfo['same_pass_hits']}, passes {vinfo['passes']}, tool changes {vinfo['toolchanges']}, "
                   f"min clear cone {vinfo['min_clear_cone']:.2f} body {vinfo['min_clear_body']:.2f} travel "
                   f"{vinfo['min_clear_travel']:.2f}, {time.time() - t0:.0f} s", flush=True)
-        with open(summary_path, "w", encoding="utf-8") as fh:
-            json.dump(summary, fh, indent=1, ensure_ascii=False, default=float)
+        save_summary(summary_path, {key: s})
     if plans:
         bedplan(plans)
     if "merge" in stages:
@@ -528,8 +608,7 @@ def main():
         print(f"{os.path.basename(MERGED)}: {len(files)} plates, {os.path.getsize(MERGED) / 1e6:.0f} MB, "
               f"<item {chk['item_tags']}, md5 bad {chk['md5_bad']}, filament mismatch {chk['filament_mismatch']}")
         summary["_merged"] = chk
-        with open(summary_path, "w", encoding="utf-8") as fh:
-            json.dump(summary, fh, indent=1, ensure_ascii=False, default=float)
+        summary = save_summary(summary_path, {"_merged": chk})
         table(summary, all_ids)
 
 
@@ -561,8 +640,9 @@ def bedplan(plans):
 
 
 def table(summary, ids):
-    rows, tot = [], np.zeros(6)
-    print("\nplate                         time   part g  total g  changes  black kept/dropped mm  passes  hits")
+    rows, tot = [], np.zeros(7)
+    print("\nplate                         time   part g  total g  changes  lake  black kept/dropped mm  passes  hits"
+          "  high lakes")
     for k in ids:
         s = summary[f"P{k:02d}"]
         sl, ov, fi = s["slice"], s["overlay"], s["final"]
@@ -570,13 +650,15 @@ def table(summary, ids):
         total = sum(x[1] for x in sl["filaments"].values()) + ov["black_g"] + ov["black_flush_g"]
         t = fi["time_s"]
         hits = ov["validate"]["later_moves_hits"]
+        lk = sl.get("lake_changes", 0)
+        high = ", ".join(f"{x[1] or x[0]} {x[2]:.0f} m" for x in s.get("lakes", []) if x[-1]) or "-"
         print(f"{s['name'][:28]:28s} {t // 3600:2d}:{t % 3600 // 60:02d}  {part:7.0f}  {total:7.0f}  {fi['toolchanges']:7d}"
-              f"  {ov['kept_mm']:8.0f} / {ov['dropped_mm']:6.0f}       {ov['validate']['passes']:3d}  {hits:4d}"
-              + ("" if s.get("tower") else f"  no tower ({s.get('tower_note', '')})"))
-        tot += [t, part, total, fi["toolchanges"], ov["kept_mm"], ov["dropped_mm"]]
+              f"  {lk:4d}  {ov['kept_mm']:8.0f} / {ov['dropped_mm']:6.0f}       {ov['validate']['passes']:3d}  {hits:4d}"
+              f"  {high}" + ("" if s.get("tower") else f"  no tower ({s.get('tower_note', '')})"))
+        tot += [t, part, total, fi["toolchanges"], ov["kept_mm"], ov["dropped_mm"], lk]
         rows.append(k)
     print(f"{'total':28s} {int(tot[0]) // 3600:3d}:{int(tot[0]) % 3600 // 60:02d} {tot[1]:7.0f}  {tot[2]:7.0f}  "
-          f"{int(tot[3]):7d}  {tot[4]:8.0f} / {tot[5]:6.0f}")
+          f"{int(tot[3]):7d}  {int(tot[6]):4d}  {tot[4]:8.0f} / {tot[5]:6.0f}")
 
 
 if __name__ == "__main__":
