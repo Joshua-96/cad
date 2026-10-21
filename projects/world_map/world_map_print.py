@@ -520,7 +520,10 @@ def main():
             print("merge skipped, missing:", ", ".join(os.path.basename(f) for f in missing))
             return
         bambu_slice.merge(files, MERGED)
-        expect = [sorted([1] + [SLOT[c[2]] for c in meta["plates"][str(k)]["colour_ranges"]]) for k in all_ids]
+        expect = []                         # black + every colour band the plate reaches
+        for k in all_ids:
+            info = plate_frame(d, meta, k)[0]
+            expect.append(sorted({1} | {SLOT[c[2]] for c in info["colour_ranges"] if c[0] < info["max_z"] - 1e-6}))
         chk = check_merged(MERGED, len(files), expect)
         print(f"{os.path.basename(MERGED)}: {len(files)} plates, {os.path.getsize(MERGED) / 1e6:.0f} MB, "
               f"<item {chk['item_tags']}, md5 bad {chk['md5_bad']}, filament mismatch {chk['filament_mismatch']}")
