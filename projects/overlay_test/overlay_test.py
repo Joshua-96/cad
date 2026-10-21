@@ -59,7 +59,7 @@ TEXTS = ((2.5, "ISL 2.5", 3.0), (3.5, "P2S 0.45", 8.0), (5.0, "Peru 5", 13.5))
 WIDTH = 0.5           # overlay line width (adhesion before thinness; 0.45 printed thin lines that peeled)
 WEDGE_FILL = math.inf  # fill the air under the bead on slopes completely (the firm 2nd-test hill loop)
 MAX_FLOW = 3.0        # up to 3x the nominal bead, so <= 0.1 mm air stays under the centre on the hill
-NOZZLE_TEMP = None     # overlay nozzle temperature: None = the slicer's (220); e.g. 210 against strings
+NOZZLE_TEMP = None     # overlay nozzle temperature: None = the slicer's (220, default); A/B test later: 230 (+10, bond)
 
 
 def height(x, y):

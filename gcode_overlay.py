@@ -789,7 +789,7 @@ def _fill_heights(tip, sup, height, closed, ds, wedge_fill=0.15, max_flow=2.0, w
 def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_offset=0.0, min_piece=1.0,
                material_min=0.05, max_air=0.45, max_drop=0.35, batch_margin=0.1, cell=0.1,
                bed=(256.0, 256.0), surface_z=None, min_pass=0.0, layer_tops=None, min_fragment=4.0,
-               wedge_fill=0.15, max_flow=2.0, fill_window=1.0, raised_fill=0.15):
+               wedge_fill=0.15, max_flow=2.0, fill_window=1.0, raised_fill=0.15, slope_z_offset=0.0):
     """Resample, lift onto the surface, check collisions, assign every piece to a pass. Returns an
     OverlayReport; ``rep.paths`` = (xyz [x, y, tip z, bead h], width, closed, batch index).
 
@@ -962,6 +962,15 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
             idx = xyz[:, 4].astype(int)
             for i, j in zip(idx[:-1], idx[1:]):
                 p["batch"][min(i, j) if abs(i - j) == 1 else max(i, j)] = k
+            if slope_z_offset < 0:
+                # on a slope across the path (air under the bead centre over +-fill_window) press the bead
+                # a little harder: the tip face stays height + slope_z_offset above the highest point under it
+                gap = xyz[:, 2] - height - sup
+                kk = max(1, int(round(fill_window / ds)))
+                env = ndimage.minimum_filter1d(gap, 2 * kk + 1, mode="wrap" if closed else "nearest")
+                on_slope = (env > 0.05) & ~(xyz[:, 3] > 0)
+                xyz = xyz.copy()
+                xyz[on_slope, 2] += max(slope_z_offset, -0.5 * height)
             tip = xyz[:, 2]
             # bead height to extrude: nominal, plus the air under the nozzle at step corners (local, fully)
             # and on slopes across the path (wedge, only a little)
@@ -1240,20 +1249,27 @@ def _hop_z(hf, chk, a, b, margin, extra_body):
 
 def _pass_gcode(cfg, st, k, zk, final, paths, chk, slot, tc_count, layer_num, height, speed, travel_speed, fan,
                 nozzle_temp, accel, retract=1.0, wipe=2.5, wipe_speed=30.0, z_hop=0.4, ramp=1.0, ramp_factor=0.5,
-                retract_short=0.4, unretract_less=0.07, short_path=10.0, coast=0.3, short_hop=3.0, hop_margin=0.05):
+                retract_short=0.4, unretract_less=0.07, short_path=10.0, coast=0.3, short_hop=3.0, hop_margin=0.05,
+                retract_hop=1.0, wipe_short=1.0, ramp_start=False, unretract_less_tc=0.4, travel_margin=0.2,
+                travel_accel=10000, slope_speed=15.0, slope_flow=1.2):
     """G-code lines of one overlay pass at the insertion point with printer state `st` (``_states``),
     after the layer at ``zk``. A mid-print pass changes to `slot`, draws, changes back to the tool in use
     and restores position, retraction, fan, acceleration and feed rate; the final pass is a new layer
     after the last one. Returns (lines, info): e (overlay mm), e_nominal (mm for the nominal bead), flush
     {slot: mm}, t (s), changes, travel.
 
-    Path ends: a path of ``short_path`` mm or more starts and ends at ``ramp_factor`` x speed for ``ramp``
-    mm and ends with a wipe of ``wipe`` mm back over its bead while retracting; a shorter one (lettering
-    strokes) runs at full speed and stops extruding ``coast`` mm before its end, then retracts in place.
-    Retraction: ``retract`` before a travel of ``short_hop`` mm or more (z-hop ``z_hop``, travel height over
-    the whole travel line), ``retract_short`` before a shorter hop, which only lifts as far as the toolhead
-    needs to clear the print and the beads drawn so far by ``hop_margin``. Every de-retraction is
-    ``unretract_less`` mm shorter than the retraction (no blob at the start)."""
+    Path ends: a path of ``short_path`` mm or more ends at ``ramp_factor`` x speed for ``ramp`` mm (and
+    starts so if ``ramp_start``: a slow start after the prime laid a blob) and ends with a wipe of ``wipe``
+    mm back over its bead while retracting; a shorter one (lettering strokes) runs at full speed, stops
+    extruding ``coast`` mm before its end and wipes ``wipe_short`` mm (at most half its length) back while
+    retracting. A path whose mean bead is over ``slope_flow`` x nominal (slope fill) runs at
+    ``slope_speed``. Retraction: ``retract`` before every travel of ``retract_hop`` mm or more,
+    ``retract_short`` before a shorter one; the last path of a pass that changes back retracts the whole
+    tool-change length while wiping. No fixed z-hop: every travel goes only as high as the toolhead needs to
+    clear print and beads drawn so far (``hop_margin`` for hops under ``short_hop`` mm, else
+    ``travel_margin``; z-hop drags the strings up), at ``travel_speed`` and ``travel_accel``. Every
+    de-retraction is ``unretract_less`` mm shorter than the retraction, the first one after the tool change
+    ``unretract_less_tc`` (the firmware has primed)."""
     cur, nxt = st["tool"], slot - 1
     ret_tc = float(cfg.get("retract_length_toolchange", "2").split(",")[0])
     flow = float(cfg_value(cfg, "filament_flow_ratio")[nxt]) if "filament_flow_ratio" in cfg else 1.0
@@ -1298,22 +1314,24 @@ def _pass_gcode(cfg, st, k, zk, final, paths, chk, slot, tc_count, layer_num, he
     for i, (xyz, w, closed) in enumerate(items):
         a = xyz[0]
         # travel to the start: long -> z-hop and the travel height of the whole line; short -> stay low
-        if pos is None:                                   # coming from the AMS cutter: clear everything
+        first = pos is None
+        if first:                                         # coming from the AMS cutter: clear everything
             zt, dist = max(float(chk.travel_z.max()), z_cur, a[2] + z_hop), 0.0
         else:
             dist = float(np.hypot(*(a[:2] - pos)))
-            if dist < short_hop:
-                zt = max(z_cur, a[2], _hop_z(beads, chk, pos, a[:2], hop_margin, 2.0 * height))
-            else:
-                zt = max(chk.travel_height(pos, a[:2]), z_cur + z_hop, a[2] + z_hop)
+            mg = hop_margin if dist < short_hop else travel_margin
+            zt = max(z_cur, a[2], _hop_z(beads, chk, pos, a[:2], mg, 2.0 * height))
         out.append(f"; LINE_WIDTH: {_f(w)}")
         if zt > z_cur + 1e-4:
             out.append(f"G1 Z{_f(zt)} F{fz}")
+        out.append(f"M204 S{int(travel_accel)}")
         out.append(f"G1 X{_f(a[0])} Y{_f(a[1])} F{int(travel_speed * 60)}")
+        out.append(f"M204 S{int(accel)}")
         if zt > a[2] + 1e-4:
             out.append(f"G1 Z{_f(a[2])} F{fz}")
-        if r_state > unretract_less:
-            out.append(f"G1 E{_f(r_state - unretract_less)} F{fe}")
+        less = unretract_less_tc if first and swap else unretract_less
+        if r_state > less:
+            out.append(f"G1 E{_f(r_state - less)} F{fe}")
         t += (max(zt - z_cur, 0.0) + zt - a[2]) / (fz / 60) + dist / travel_speed + 0.5
         info["travel"] += dist
         # the path: long -> slower first / last `ramp` mm; short -> full speed, no E over the last `coast` mm
@@ -1327,8 +1345,10 @@ def _pass_gcode(cfg, st, k, zk, final, paths, chk, slot, tc_count, layer_num, he
         xyz = np.column_stack([np.interp(s1, s0, xyz[:, j]) for j in range(xyz.shape[1])])
         seg3 = np.linalg.norm(np.diff(xyz[:, :3], axis=0), axis=1)
         sm = 0.5 * (s1[:-1] + s1[1:])
-        feed = (np.full(len(sm), speed) if short
-                else np.where((sm < ramp) | (sm > length - ramp), speed * ramp_factor, speed))
+        hs = 0.5 * (xyz[1:, 3] + xyz[:-1, 3])
+        v = slope_speed if (seg3 * hs).sum() > slope_flow * height * seg3.sum() else speed
+        slow = (sm > length - ramp) | ((sm < ramp) if ramp_start else False)
+        feed = np.full(len(sm), v) if short else np.where(slow, v * ramp_factor, v)
         h = 0.5 * (xyz[1:, 3] + xyz[:-1, 3])
         e = w * h * seg3 / FIL_AREA * flow
         info["e_nominal"] += float((w * height * seg3 / FIL_AREA * flow).sum())
@@ -1349,13 +1369,16 @@ def _pass_gcode(cfg, st, k, zk, final, paths, chk, slot, tc_count, layer_num, he
         info["e"] += float(e.sum())
         t += float((seg3 / feed).sum())
         # end: retract (wiping back over the bead on a long path); z-hop only before a long travel
-        if not short and wipe > 0:
-            wp = _wipe_path(xyz[:, :3], closed, wipe, 0.5 * w + chk.tool.tip_radius)
+        wlen = wipe if not short else min(wipe_short, 0.5 * length)
+        if wlen > 0.05:
+            wp = _wipe_path(xyz[:, :3], closed, wlen, 0.5 * w + chk.tool.tip_radius)
             wp = wp[np.r_[True, np.linalg.norm(np.diff(wp, axis=0), axis=1) > 1e-4]]
         else:
             wp = xyz[-1:, :3]
         nd = float(np.hypot(*(items[i + 1][0][0, :2] - wp[-1, :2]))) if i + 1 < len(items) else math.inf
-        rl = retract_short if nd < short_hop else retract
+        rl = retract_short if nd < retract_hop else retract
+        if i + 1 == len(items) and swap and not final:
+            rl = max(rl, ret_tc)                         # all of the change retraction while wiping
         wl = _seg_len(wp)
         if wl.sum() > 0.05:
             de = rl * wl / wl.sum()
@@ -1367,9 +1390,6 @@ def _pass_gcode(cfg, st, k, zk, final, paths, chk, slot, tc_count, layer_num, he
             t += rl / (fe / 60)
         end = wp[-1]
         r_state, z_cur, pos = rl, float(end[2]), np.asarray(end[:2], float)
-        if nd >= short_hop:
-            z_cur += z_hop
-            out.append(f"G1 Z{_f(z_cur)} F{fz}")
         _burn(beads, xyz, w)
     z_safe = max(float(chk.travel_z.max()), z_cur + 1.0)
     out.append(f"G1 Z{_f(z_safe)} F{fz}")
@@ -1529,12 +1549,13 @@ def _patch_slice_info(xml, plate, slot, cfg, add_m, add_g, t_add, layers, tray_i
 
 
 def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=1, width=0.45, height=0.25,
-                tool=None, speed=20.0, travel_speed=500.0, fan=0.3, nozzle_temp=None, accel=1000, ds=0.25,
+                tool=None, speed=20.0, travel_speed=600.0, fan=0.0, nozzle_temp=None, accel=1000, ds=0.25,
                 z_offset=0.0, min_piece=1.0, colour=None, tray_id=None, cell=0.1, max_air=0.45, max_drop=None,
                 batches=None, batch_margin=0.1, min_pass=5.0, retract=1.0, wipe=2.5, wipe_speed=30.0, z_hop=0.4,
                 ramp=1.0, ramp_factor=0.5, retract_short=0.4, unretract_less=0.07, short_path=10.0, coast=0.3,
                 short_hop=3.0, join_tol=0.05, min_fragment=4.0, wedge_fill=0.15, max_flow=2.0, fill_window=1.0,
-                raised_fill=0.15):
+                raised_fill=0.15, retract_hop=1.0, wipe_short=1.0, ramp_start=False, unretract_less_tc=0.4,
+                travel_margin=0.2, travel_accel=10000, slope_speed=15.0, slope_flow=1.2, slope_z_offset=-0.03):
     """Add non-planar overlay passes in AMS slot `slot` (1-based) to plate `plate` of a sliced *.gcode.3mf
     and write the result to out_path. ``batches``: None = one pass after the print; "auto" = passes during
     the print at heights chosen so every line fits the toolhead window; or a list of Z (each rounded up to
@@ -1579,7 +1600,8 @@ def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=1
     rep = plan_paths(polylines, seg, tool, width, height, zs, ds, z_offset, min_piece, max_air=max_air,
                      max_drop=max_drop, batch_margin=batch_margin, cell=cell, bed=bed, surface_z=surface_z,
                      min_pass=min_pass, layer_tops=tops, min_fragment=min_fragment, wedge_fill=wedge_fill,
-                     max_flow=max_flow, fill_window=fill_window, raised_fill=raised_fill)
+                     max_flow=max_flow, fill_window=fill_window, raised_fill=raised_fill,
+                     slope_z_offset=slope_z_offset)
     rep.slot = slot
     if not rep.paths:
         raise ValueError("no overlay path survived the collision check: " + rep.summary())
@@ -1603,7 +1625,10 @@ def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=1
         blk, info = _pass_gcode(cfg, st, k, z_layer, final, paths, rep.checkers[k], slot,
                                 int(tc_orig[idx]) + inserted, n, height, speed, travel_speed, fan, nozzle_temp,
                                 accel, retract, wipe, wipe_speed, z_hop, ramp, ramp_factor, retract_short,
-                                unretract_less, short_path, coast, short_hop)
+                                unretract_less, short_path, coast, short_hop, retract_hop=retract_hop,
+                                wipe_short=wipe_short, ramp_start=ramp_start, unretract_less_tc=unretract_less_tc,
+                                travel_margin=travel_margin, travel_accel=travel_accel, slope_speed=slope_speed,
+                                slope_flow=slope_flow)
         pieces += lines[prev:idx]
         blocks_t.append((len(pieces), info["t"]))
         pieces += blk

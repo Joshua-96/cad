@@ -126,14 +126,22 @@ draw lines and lettering in black on top of the printed relief, following its su
   +15 % (`wedge_fill`), and none where the tip rides over a stroke beside the path. Whole-wedge filling
   (up to 2x) made the hill loop of the 2nd test 2x wide and lumpy, but it held best; the straight line
   crossing the terraces peeled a little. Adhesion before thinness (user, 2026-10-21): the overlay test now uses
-  width 0.5, `wedge_fill=inf` (fill slopes completely), `max_flow=3`; lettering keeps `raised_fill` 0.15. `rep.air` / `validate` report the air left (> 0.1 mm per mm of line).
+  width 0.5, `wedge_fill=inf` (fill slopes completely), `max_flow=3`; lettering keeps `raised_fill` 0.15.
+  3rd print (2026-10-21): cross line on the hill solid and even; loop held but could be peeled by hand
+  (moderate); lettering 5 mm clean, 3.5 readable, 2.5 illegible -> map minimum cap 3.5; hair strings on
+  most travels; ridge and valley lines beaded with end blobs (same tip height and E/mm as the smooth 1st
+  test apart from +11 % width) -> fan off, no slow start, smaller prime, retract/wipe on every travel. `rep.air` / `validate` report the air left (> 0.1 mm per mm of line).
 - **Order and path ends:** strokes that touch are joined (`join_tol`), the longest path goes first (it
   carries the prime after the tool change), then nearest neighbour. Pieces cut out of a longer line shorter
   than 4 mm are dropped (`min_fragment`: a stub prints as a blob and got dragged along the ridge). Paths
-  >= 10 mm: first / last 1 mm at 50 %, wipe 2.5 mm back over the bead while retracting. Shorter ones
-  (lettering): full speed, no extrusion over the last 0.3 mm (`coast`), retract in place. Retract 1.0 mm
-  before travels >= 3 mm (z-hop 0.4, 500 mm/s), 0.4 mm before shorter hops, which only lift as far as the
-  toolhead needs to clear print and beads by 0.05 mm. De-retract 0.07 mm less than retracted.
+  >= 10 mm: last 1 mm at 50 % (no slow start: after the prime it laid a blob), wipe 2.5 mm back over
+  the bead while retracting. Shorter ones (lettering): full speed, no extrusion over the last 0.3 mm
+  (`coast`), wipe 1 mm (at most half the stroke) back while retracting. Retract 1.0 mm before every travel
+  >= 1 mm, 0.4 below; the last path before the change back retracts all 2 mm while wiping. No fixed
+  z-hop (it drags strings up): every travel only as high as print and beads need (+0.05 for hops < 3 mm,
+  +0.2 otherwise), 600 mm/s at 10000 mm/s2. De-retract 0.07 mm less than retracted, 0.4 less after the
+  tool change (the firmware primes). Part fan off (`fan=0`: the bead stays hot while it bonds); slope
+  paths (mean bead > 1.2x) at 15 mm/s and 0.03 mm lower (`slope_z_offset`).
 - **Lettering:** 0.45 lines need letters spaced wider than the 1 mm tip face (plus bead), otherwise the
   nozzle rides over the neighbouring stroke. At 2.5 mm cap 18 % of the strokes do, at 3.5 mm < 1 %; dots
   (< 1 mm) are dropped. The map uses caps 7 down to 2.5 (codes) / 3.0 (names).
