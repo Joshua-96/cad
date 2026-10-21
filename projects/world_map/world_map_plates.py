@@ -257,20 +257,23 @@ def leaf_candidates(g, lons, lats):
     rot = ~axis & (np.maximum(w, h) <= MAX_PIECE * 1.42) & (narrow >= MIN_WIDTH * 0.7)
     keys = list(zip(i0[rot].tolist(), i1[rot].tolist(), j0[rot].tolist(), j1[rot].tolist()))
     if keys:
-        kk = np.array(keys)
         gx, gy = g.proj(*[a.ravel() for a in np.meshgrid(lons, lats, indexing="ij")])
         node = np.column_stack([gx, gy]).reshape(ni, nj, 2)       # graticule nodes (meridians between
-        n = kk[:, 3] - kk[:, 2] + 1                                 # nodes are almost straight)
-        idx = np.repeat(np.arange(len(kk)), n)
-        jj = np.concatenate([np.arange(a, b + 1) for a, b in kk[:, 2:]])
-        coords = np.vstack([node[kk[idx, 0], jj], node[kk[idx, 1], jj]])
-        order = np.argsort(np.r_[idx, idx], kind="stable")
-        hull = shapely.convex_hull(shapely.multipoints(coords[order], indices=np.r_[idx, idx][order]))
-        rr = shapely.get_coordinates(shapely.minimum_rotated_rectangle(hull)).reshape(len(keys), 5, 2)
-        s1 = np.hypot(*(rr[:, 1] - rr[:, 0]).T)
-        s2 = np.hypot(*(rr[:, 2] - rr[:, 1]).T)
-        good = (np.maximum(s1, s2) <= MAX_PIECE) & (np.minimum(s1, s2) >= MIN_WIDTH)
-        out.update({k: float(w_) for k, o, w_ in zip(keys, good, np.minimum(s1, s2)) if o})
+        for c0 in range(0, len(keys), 20000):                      # nodes are almost straight); in chunks:
+            ck = keys[c0:c0 + 20000]                               # millions of GEOS hulls at once took ~13 GB
+            kk = np.array(ck)
+            n = kk[:, 3] - kk[:, 2] + 1
+            idx = np.repeat(np.arange(len(kk)), n)
+            jj = np.concatenate([np.arange(a, b + 1) for a, b in kk[:, 2:]])
+            coords = np.vstack([node[kk[idx, 0], jj], node[kk[idx, 1], jj]])
+            order = np.argsort(np.r_[idx, idx], kind="stable")
+            hull = shapely.convex_hull(shapely.multipoints(coords[order], indices=np.r_[idx, idx][order]))
+            rr = shapely.get_coordinates(shapely.minimum_rotated_rectangle(hull)).reshape(len(ck), 5, 2)
+            del hull
+            s1 = np.hypot(*(rr[:, 1] - rr[:, 0]).T)
+            s2 = np.hypot(*(rr[:, 2] - rr[:, 1]).T)
+            good = (np.maximum(s1, s2) <= MAX_PIECE) & (np.minimum(s1, s2) >= MIN_WIDTH)
+            out.update({k: float(w_) for k, o, w_ in zip(ck, good, np.minimum(s1, s2)) if o})
     return out
 
 
