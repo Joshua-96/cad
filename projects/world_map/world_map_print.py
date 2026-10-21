@@ -591,7 +591,7 @@ def main():
                   f"min clear cone {vinfo['min_clear_cone']:.2f} body {vinfo['min_clear_body']:.2f} travel "
                   f"{vinfo['min_clear_travel']:.2f}, {time.time() - t0:.0f} s", flush=True)
         save_summary(summary_path, {key: s})
-    if plans:
+    if len(plans) > 1:                           # a one-plate run keeps the full bed plan
         bedplan(plans)
     if "merge" in stages:
         files = [os.path.join(SINGLE, f"P{k:02d}.gcode.3mf") for k in all_ids]
