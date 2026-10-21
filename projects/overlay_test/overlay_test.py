@@ -52,8 +52,10 @@ OVERLAY, LOW, HIGH = 1, 3, 2                       # black lines, relief below (
 COLOURS = [AMS[i][1] for i in sorted(AMS)]
 FILAMENT = os.path.join(bambu_slice.PROFILES, "Bambu PLA Matte @BBL P2S.json")
 FILAMENT_ID = "GFA01"
-CAP = 3.5              # lettering cap height
-TEXT = "P2S 0.45"
+# lettering (single stroke, 0.45 wide): cap height, text, baseline y. 3.5 = the first test; 2.5 / 3.0 is the
+# smallest the world map uses (country codes / names), 5 for comparison
+TEXTS = ((2.5, "ISL 2.5", 3.0), (3.5, "P2S 0.45", 8.0), (5.0, "Peru 5", 13.5))
+NOZZLE_TEMP = None     # overlay nozzle temperature: None = the slicer's (220); e.g. 210 against strings
 
 
 def height(x, y):
@@ -185,7 +187,8 @@ def overlay_lines():
     loop = np.column_stack([HILL[0] + r * np.cos(t), HILL[1] + r * np.sin(t)])
     loop[-1] = loop[0]
     lines.append(loop)
-    lines += text_strokes(TEXT, CAP, 4.0, 8.0)
+    for cap, text, y0 in TEXTS:
+        lines += text_strokes(text, cap, 4.0, y0)
     return lines
 
 
@@ -220,11 +223,27 @@ def main():
     for tag, batches in (("", "auto"), ("_end_only", None)):
         dst = os.path.join(OUT, f"{NAME}{tag}.gcode.3mf")
         rep = add_overlay(sliced, dst, 1, polylines, slot=OVERLAY, width=0.45, height=0.25, tool=tool,
-                          colour=COLOURS[OVERLAY - 1], tray_id=FILAMENT_ID, batches=batches)
+                          colour=COLOURS[OVERLAY - 1], tray_id=FILAMENT_ID, batches=batches, nozzle_temp=NOZZLE_TEMP)
         print(f"{os.path.basename(dst)}: {rep.summary()}")
         for p in rep.passes:
             print(f"  pass after z={p['z']:.2f} (layer {p['layer']}{', final' if p['final'] else ''}): "
-                  f"{p['paths']} paths, {p['mm']:.1f} mm, {p['changes']} tool changes")
+                  f"{p['paths']} paths, {p['mm']:.1f} mm (mean {p['mean_mm']:.1f} mm), {p['changes']} tool changes, "
+                  f"extruded {p['e_mm']:.2f} mm filament vs nominal {p['e_nominal_mm']:.2f} (x{p['flow']:.2f}), "
+                  f"air max {p['air_max']:.2f}, > 0.1 mm over {p['air_over_0.1_mm']:.1f} mm")
+        short = [0.0, 0.0, 0.0, 0]
+        for (xyz, w, closed, k), air in zip(rep.paths, rep.air):
+            sl = np.hypot(*np.diff(xyz[:, :2], axis=0).T)
+            hm = 0.5 * (xyz[1:, 3] + xyz[:-1, 3])
+            over = float((sl * (np.maximum(air[:-1], air[1:]) > 0.1)).sum())
+            flow = float((sl * hm).sum() / max(sl.sum(), 1e-9) / 0.25)
+            if sl.sum() < 5.0:
+                short = [short[0] + sl.sum(), short[1] + flow * sl.sum(), short[2] + over, short[3] + 1]
+                continue
+            print(f"    path from {np.round(xyz[0, :2], 1)} to {np.round(xyz[-1, :2], 1)} (pass {k + 1}): "
+                  f"{sl.sum():.1f} mm, flow x{flow:.2f}, air max {air.max():.2f}, > 0.1 mm over {over:.1f} mm")
+        if short[3]:
+            print(f"    {short[3]} short paths (< 5 mm, lettering): {short[0]:.1f} mm, flow x{short[1] / short[0]:.2f}, "
+                  f"air > 0.1 mm over {short[2]:.1f} mm")
         for d in rep.drop_info:
             print(f"  dropped {d['mm']:.1f} mm ({d['why']}) from {np.round(d['xy0'], 1)} to {np.round(d['xy1'], 1)}, "
                   f"steepest slope within the cone radius {d['slope_deg']:.0f} deg")
