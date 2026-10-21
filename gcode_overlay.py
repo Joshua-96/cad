@@ -977,6 +977,7 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
                 break
             cand = nxt
         new = {}
+        drawn = []
         for xyz, w, closed, pi, sup in final:
             p = polys[pi]
             idx = xyz[:, 4].astype(int)
@@ -990,7 +991,16 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
                 env = ndimage.minimum_filter1d(gap, 2 * kk + 1, mode="wrap" if closed else "nearest")
                 on_slope = (env > 0.05) & ~(xyz[:, 3] > 0)
                 xyz = xyz.copy()
+                tip0 = xyz[on_slope, 2].copy()
                 xyz[on_slope, 2] += max(slope_z_offset, -0.5 * height)
+                if drawn and on_slope.any():
+                    # but never below the top of an earlier bead of this pass within the later-move radius
+                    # (+ ds: the moves between samples), e.g. a continuation piece that is not lifted
+                    e = np.vstack(drawn)
+                    nb = cKDTree(e[:, :2]).query_ball_point(xyz[on_slope, :2], 0.5 * w + tool.tip_radius + ds)
+                    top = np.array([e[ix, 2].max() if ix else -np.inf for ix in nb])
+                    xyz[on_slope, 2] = np.maximum(xyz[on_slope, 2], np.minimum(top, tip0))
+            drawn.append(_resample(xyz[:, :3], 0.1))
             tip = xyz[:, 2]
             # bead height to extrude: nominal, plus the air under the nozzle at step corners (local, fully)
             # and on slopes across the path (wedge, only a little)
