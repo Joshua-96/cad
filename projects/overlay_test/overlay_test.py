@@ -236,13 +236,13 @@ def main():
             hm = 0.5 * (xyz[1:, 3] + xyz[:-1, 3])
             over = float((sl * (np.maximum(air[:-1], air[1:]) > 0.1)).sum())
             flow = float((sl * hm).sum() / max(sl.sum(), 1e-9) / 0.25)
-            if sl.sum() < 5.0:
+            if sl.sum() < 10.0:
                 short = [short[0] + sl.sum(), short[1] + flow * sl.sum(), short[2] + over, short[3] + 1]
                 continue
             print(f"    path from {np.round(xyz[0, :2], 1)} to {np.round(xyz[-1, :2], 1)} (pass {k + 1}): "
                   f"{sl.sum():.1f} mm, flow x{flow:.2f}, air max {air.max():.2f}, > 0.1 mm over {over:.1f} mm")
         if short[3]:
-            print(f"    {short[3]} short paths (< 5 mm, lettering): {short[0]:.1f} mm, flow x{short[1] / short[0]:.2f}, "
+            print(f"    {short[3]} short paths (< 10 mm, lettering): {short[0]:.1f} mm, flow x{short[1] / short[0]:.2f}, "
                   f"air > 0.1 mm over {short[2]:.1f} mm")
         for d in rep.drop_info:
             print(f"  dropped {d['mm']:.1f} mm ({d['why']}) from {np.round(d['xy0'], 1)} to {np.round(d['xy1'], 1)}, "

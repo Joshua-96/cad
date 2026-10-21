@@ -762,16 +762,20 @@ def join_polylines(polylines, tol=0.05):
     return [(xy, w) for xy, w in items]
 
 
-def _fill_heights(tip, sup, height, closed, ds, wedge_fill=0.15, max_flow=2.0, window=1.0):
+def _fill_heights(tip, sup, height, closed, ds, wedge_fill=0.15, max_flow=2.0, window=1.0, raised=None):
     """Bead height to extrude per point (-> E) and the air left under it. ``gap`` = nozzle tip - nominal
     bead - support (printed surface or a bead crossed): where the tip rides on a step corner or the uphill
     side of a slope. The part of the gap that persists over +-``window`` mm (a slope across the path, the
     wedge) is filled only up to ``wedge_fill`` x height; the local rest (a layer step the tip is still
-    above, a short dip) is filled completely, up to ``max_flow`` x height in total."""
+    above, a short dip) is filled completely, up to ``max_flow`` x height in total. Not where the tip is
+    ``raised`` to ride over a bead beside the path (strokes closer than the tip face): filling down to the
+    surface there makes the blobs that merge small lettering; those get the wedge share only."""
     gap = np.maximum(tip - height - sup, 0.0)
     k = max(1, int(round(window / ds)))
     env = ndimage.minimum_filter1d(gap, 2 * k + 1, mode="wrap" if closed else "nearest")
     fill = np.minimum(env, wedge_fill * height) + (gap - env)
+    if raised is not None:
+        fill = np.where(raised, np.minimum(gap, wedge_fill * height), fill)
     h_eff = np.minimum(height + fill, max_flow * height)
     return h_eff, gap - (h_eff - height)
 
@@ -955,7 +959,8 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
             tip = xyz[:, 2]
             # bead height to extrude: nominal, plus the air under the nozzle at step corners (local, fully)
             # and on slopes across the path (wedge, only a little)
-            h_eff, air = _fill_heights(tip, sup, height, closed, ds, wedge_fill, max_flow, fill_window)
+            h_eff, air = _fill_heights(tip, sup, height, closed, ds, wedge_fill, max_flow, fill_window,
+                                       raised=xyz[:, 3] > 0)
             cone, body = chk.clearance(xyz[:, :2], tip)
             rep.min_clear_cone = min(rep.min_clear_cone, float(cone.min()))
             rep.min_clear_body = min(rep.min_clear_body, float(body.min()))
@@ -1229,7 +1234,7 @@ def _hop_z(hf, chk, a, b, margin, extra_body):
 
 def _pass_gcode(cfg, st, k, zk, final, paths, chk, slot, tc_count, layer_num, height, speed, travel_speed, fan,
                 nozzle_temp, accel, retract=1.0, wipe=2.5, wipe_speed=30.0, z_hop=0.4, ramp=1.0, ramp_factor=0.5,
-                retract_short=0.4, unretract_less=0.07, short_path=5.0, coast=0.3, short_hop=3.0, hop_margin=0.05):
+                retract_short=0.4, unretract_less=0.07, short_path=10.0, coast=0.3, short_hop=3.0, hop_margin=0.05):
     """G-code lines of one overlay pass at the insertion point with printer state `st` (``_states``),
     after the layer at ``zk``. A mid-print pass changes to `slot`, draws, changes back to the tool in use
     and restores position, retraction, fan, acceleration and feed rate; the final pass is a new layer
@@ -1338,15 +1343,13 @@ def _pass_gcode(cfg, st, k, zk, final, paths, chk, slot, tc_count, layer_num, he
         info["e"] += float(e.sum())
         t += float((seg3 / feed).sum())
         # end: retract (wiping back over the bead on a long path); z-hop only before a long travel
-        if i + 1 < len(items):
-            nd = float(np.hypot(*(items[i + 1][0][0, :2] - xyz[-1, :2])))
-        else:
-            nd = math.inf
-        rl = retract_short if nd < short_hop else retract
         if not short and wipe > 0:
             wp = _wipe_path(xyz[:, :3], closed, wipe, 0.5 * w + chk.tool.tip_radius)
+            wp = wp[np.r_[True, np.linalg.norm(np.diff(wp, axis=0), axis=1) > 1e-4]]
         else:
             wp = xyz[-1:, :3]
+        nd = float(np.hypot(*(items[i + 1][0][0, :2] - wp[-1, :2]))) if i + 1 < len(items) else math.inf
+        rl = retract_short if nd < short_hop else retract
         wl = _seg_len(wp)
         if wl.sum() > 0.05:
             de = rl * wl / wl.sum()
@@ -1523,7 +1526,7 @@ def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=1
                 tool=None, speed=20.0, travel_speed=500.0, fan=0.3, nozzle_temp=None, accel=1000, ds=0.25,
                 z_offset=0.0, min_piece=1.0, colour=None, tray_id=None, cell=0.1, max_air=0.45, max_drop=None,
                 batches=None, batch_margin=0.1, min_pass=5.0, retract=1.0, wipe=2.5, wipe_speed=30.0, z_hop=0.4,
-                ramp=1.0, ramp_factor=0.5, retract_short=0.4, unretract_less=0.07, short_path=5.0, coast=0.3,
+                ramp=1.0, ramp_factor=0.5, retract_short=0.4, unretract_less=0.07, short_path=10.0, coast=0.3,
                 short_hop=3.0, join_tol=0.05, min_fragment=4.0, wedge_fill=0.15, max_flow=2.0, fill_window=1.0):
     """Add non-planar overlay passes in AMS slot `slot` (1-based) to plate `plate` of a sliced *.gcode.3mf
     and write the result to out_path. ``batches``: None = one pass after the print; "auto" = passes during
