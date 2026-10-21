@@ -471,10 +471,12 @@ def main():
         final = os.path.join(SINGLE, f"{key}.gcode.3mf")
         if "project" in stages and (a.force or not os.path.exists(proj)):
             fp = footprint_grid(inside, bbox)
-            offset, tower = place(fp, bbox, tcfg)
+            n_col = sum(c[0] < info["max_z"] - 1e-6 for c in info["colour_ranges"])
+            offset, tower = place(fp, bbox, tcfg, tower=n_col > 1)          # one colour: no tower needed
             rng = write_project(proj, k, info, meta, v, f, offset, tower)
             plans.append((key, fp, offset, tower))
-            s.update({"offset": offset, "tower": tower, "size": [bbox[2], bbox[3]],
+            s.update({"offset": offset, "tower": tower, "size": [bbox[2], bbox[3]], "colours": n_col,
+                      "tower_note": "" if tower else "one colour" if n_col < 2 else "no room",
                       "ranges": [list(r) for r in rng]})
             print(f"{key} {info['name']}: {bbox[2]:.1f} x {bbox[3]:.1f} at {offset}, tower {tower}, "
                   f"ranges {[(r[0], r[2], r[3]) for r in rng]}", flush=True)
@@ -567,7 +569,7 @@ def table(summary, ids):
         hits = ov["validate"]["later_moves_hits"]
         print(f"{s['name'][:28]:28s} {t // 3600:2d}:{t % 3600 // 60:02d}  {part:7.0f}  {total:7.0f}  {fi['toolchanges']:7d}"
               f"  {ov['kept_mm']:8.0f} / {ov['dropped_mm']:6.0f}       {ov['validate']['passes']:3d}  {hits:4d}"
-              + ("" if s.get("tower") else "  no tower"))
+              + ("" if s.get("tower") else f"  no tower ({s.get('tower_note', '')})"))
         tot += [t, part, total, fi["toolchanges"], ov["kept_mm"], ov["dropped_mm"]]
         rows.append(k)
     print(f"{'total':28s} {int(tot[0]) // 3600:3d}:{int(tot[0]) % 3600 // 60:02d} {tot[1]:7.0f}  {tot[2]:7.0f}  "
