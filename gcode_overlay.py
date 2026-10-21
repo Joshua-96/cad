@@ -37,6 +37,9 @@ API
   (4 mm), ``short_path`` (10 mm: ramp + wipe above, coast below), ``ramp`` / ``ramp_factor``, ``retract``
   (1.0 before long travels) / ``retract_short`` (0.4), ``unretract_less`` (0.07), ``wipe`` /
   ``wipe_speed``, ``coast`` (0.3), ``short_hop`` (3 mm: shorter hops stay low), ``z_hop`` (0.4).
+- ``self_stack`` (None = off): True or bed boxes for paths that may come back over their own bead (a
+  continuous script word, text_paths.py): they ride on it there like on another path's bead (see
+  ``_stack_crossings``). ``validate(..., self_check=True)`` checks those paths against themselves.
 - Coordinate helpers: ``object_bboxes(gcode_3mf, plate)`` (bed bbox per object from
   ``Metadata/plate_N.json``, present in sliced files), ``item_transforms(project_3mf)`` (build item x
   component transform per object from an unsliced project 3MF), ``placement_from_bbox(local_bbox,
@@ -789,7 +792,8 @@ def _fill_heights(tip, sup, height, closed, ds, wedge_fill=0.15, max_flow=2.0, w
 def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_offset=0.0, min_piece=1.0,
                material_min=0.05, max_air=0.45, max_drop=0.35, batch_margin=0.1, cell=0.1,
                bed=(256.0, 256.0), surface_z=None, min_pass=0.0, layer_tops=None, min_fragment=4.0,
-               wedge_fill=0.15, max_flow=2.0, fill_window=1.0, raised_fill=0.15, slope_z_offset=0.0):
+               wedge_fill=0.15, max_flow=2.0, fill_window=1.0, raised_fill=0.15, slope_z_offset=0.0,
+               self_stack=None):
     """Resample, lift onto the surface, check collisions, assign every piece to a pass. Returns an
     OverlayReport; ``rep.paths`` = (xyz [x, y, tip z, bead h], width, closed, batch index).
 
@@ -813,7 +817,11 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
     a longer line (clipped, collision) shorter than ``min_fragment`` mm is dropped as too short: a stub
     of a line is no use and prints as a blob; whole short lines (strokes) only need ``min_piece``.
     Flow: ``_fill_heights`` (``wedge_fill``, ``max_flow``, ``fill_window``); ``rep.air`` holds the air
-    left under each kept path."""
+    left under each kept path.
+    ``self_stack`` (None = off, the default): True, or a bed box (x0, y0, x1, y1) or a list of boxes for
+    the polylines lying inside one: a path that comes back over its own bead (loops of a continuous script word, a connector
+    beside a stroke) rides on it like on an earlier path's bead (``_stack_crossings``), and that bead
+    counts as support for the air check."""
     def field(zk, beads):
         s = seg if zk is None else seg[seg[:, 4] <= zk + 1e-6]
         h = rasterize_segments(s, cell, bed)
@@ -849,6 +857,14 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
         p["hit_cone"] = np.zeros(len(p["seg"]), bool)
         p["hit_body"] = np.zeros(len(p["seg"]), bool)
         p["air"] = np.zeros(len(p["seg"]), bool)
+        if self_stack is None or self_stack is False:
+            p["self"] = False
+        elif self_stack is True:
+            p["self"] = True
+        else:
+            boxes = [self_stack] if np.isscalar(self_stack[0]) else self_stack
+            p["self"] = any(bool(((pts[:, 0] >= x0) & (pts[:, 0] <= x1) & (pts[:, 1] >= y0)
+                                  & (pts[:, 1] <= y1)).all()) for x0, y0, x1, y1 in boxes)
         polys.append(p)
     if isinstance(batches, str) and batches == "auto":
         xy = np.vstack([p["pts"][p["on"]] for p in polys] or [np.zeros((0, 2))])
@@ -926,11 +942,15 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
                 break
             ordered = order_paths(cand, start=start, longest_first=True)
             stacked = _stack_crossings(ordered, height, tool.tip_radius + 0.5 * ds,
-                                       {pi: len(polys[pi]["pts"]) for pi in tipk}, ds)
+                                       {pi: len(polys[pi]["pts"]) for pi in tipk}, ds,
+                                       self_src={pi for pi in tipk if polys[pi]["self"]})
             final, nxt, bad_any, earlier = [], [], False, []
             for xyz, w, closed, pi in stacked:
                 p = polys[pi]
                 sup = hf.at(xyz[:, :2]).astype(float)
+                if p["self"]:
+                    sup = np.maximum(sup, _self_support(xyz[:, :3], w, closed,
+                                                        2 * (tool.tip_radius + 0.5 * ds + 0.5 * w) + ds))
                 if earlier:
                     e = np.vstack(earlier)
                     nb = cKDTree(e[:, :2]).query_ball_point(xyz[:, :2], 0.5 * w)
@@ -1025,18 +1045,58 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
     return rep
 
 
-def _stack_crossings(paths, height, r_contact, src_len=None, ds=0.25):
+def _self_pairs(xy, closed, r, skip):
+    """Point pairs (i < j) of one path within r of each other but more than `skip` mm apart along it (the
+    path comes back to itself; closed loops measured both ways round)."""
+    arc = np.r_[0.0, np.cumsum(_seg_len(xy))]
+    pr = cKDTree(xy[:, :2]).query_pairs(r, output_type="ndarray")
+    if not len(pr):
+        return pr.reshape(0, 2)
+    d = np.abs(arc[pr[:, 1]] - arc[pr[:, 0]])
+    if closed:
+        d = np.minimum(d, arc[-1] - d)
+    return pr[d > skip]
+
+
+def _self_support(xyz, w, closed, skip):
+    """Per point: the highest tip of the same path's earlier points within w / 2 (more than `skip` mm
+    back along it), -inf where none: its own bead under it where the path comes back over itself."""
+    out = np.full(len(xyz), -np.inf)
+    pr = _self_pairs(xyz, closed, 0.5 * w, skip)
+    if len(pr):
+        np.maximum.at(out, pr[:, 1], xyz[pr[:, 0], 2])
+    return out
+
+
+def _stack_crossings(paths, height, r_contact, src_len=None, ds=0.25, self_src=()):
     """Paths [(xyz [x, y, tip], width, closed)] in drawing order. Where a path comes within its contact
     radius + the half width of an earlier path's bead (a crossing, or two strokes touching), its tip is
     raised to ride on that bead: tip >= earlier tip + height. Returns [(xyz [x, y, tip, raised 0/1, extra
     columns of the input...], width, closed, extra tuple items...)].
+    ``self_src``: source ids whose paths also stack on themselves (in drawing order), against earlier
+    points of the same path more than 2 r + ds back along it: within half the bead width (on that bead)
+    the tip rides on it (+ height), within r (the bead beside the path, under the tip face) the tip only
+    stays at least at its top (the later-move criterion of ``validate``), so a tight loop keeps its
+    contact with the surface instead of hanging a bead height up.
     ``src_len``: {source id: point count} when each path carries its source polyline id as 4th tuple item
     and the point index along it as 4th xyz column: pieces of the same line that continue each other
     (indices within the stacking radius, closed loops wrapping) are not stacked on each other."""
     n = [len(p[0]) for p in paths]
     tips = np.concatenate([p[0][:, 2] for p in paths]).astype(float)
     raised = np.zeros(len(tips))
-    if len(paths) > 1:
+    selfp = {}
+    if self_src:
+        r = r_contact + 0.5 * max(p[1] for p in paths)
+        a = 0
+        for m, (p, k) in enumerate(zip(paths, n)):
+            if len(p) > 3 and p[3] in self_src:
+                pr = _self_pairs(p[0][:, :2], bool(p[2]), r, 2 * r + ds)
+                if len(pr):
+                    pr = pr[np.argsort(pr[:, 1], kind="stable")]
+                    on = np.linalg.norm(p[0][pr[:, 0], :2] - p[0][pr[:, 1], :2], axis=1) <= 0.5 * p[1] + 1e-9
+                    selfp[m] = np.column_stack([pr + a, on])
+            a += k
+    if len(paths) > 1 or selfp:
         pts = np.vstack([p[0][:, :2] for p in paths])
         own = np.repeat(np.arange(len(paths)), n)
         r = r_contact + 0.5 * max(p[1] for p in paths)
@@ -1063,13 +1123,18 @@ def _stack_crossings(paths, height, r_contact, src_len=None, ds=0.25):
         o = np.argsort(own[late], kind="stable")
         early, late, add = early[o], late[o], add[o]
         bounds = np.searchsorted(own[late], np.arange(len(paths) + 1))
-        for m in range(1, len(paths)):                       # earlier paths are final when m is processed
+        for m in range(len(paths)):                          # earlier paths are final when m is processed
             sl = slice(bounds[m], bounds[m + 1])
             e, la = early[sl], late[sl]
             if len(la):
                 before = tips[la].copy()
                 np.maximum.at(tips, la, tips[e] + add[sl])
                 raised[la] = np.maximum(raised[la], (tips[la] > before + 1e-9).astype(float))
+            for i, j, on in selfp.get(m, ()):                # own earlier points, in drawing order
+                t = tips[i] + (height if on else 0.0)
+                if t > tips[j] + 1e-9:
+                    tips[j] = t
+                    raised[j] = 1.0
     out, a = [], 0
     for (xyz, w, closed, *rest), k in zip(paths, n):
         out.append((np.column_stack([xyz[:, :2], tips[a:a + k], raised[a:a + k], xyz[:, 3:]]), w, closed, *rest))
@@ -1569,7 +1634,8 @@ def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=1
                 ramp=1.0, ramp_factor=0.5, retract_short=0.4, unretract_less=0.07, short_path=10.0, coast=0.3,
                 short_hop=3.0, join_tol=0.05, min_fragment=4.0, wedge_fill=0.15, max_flow=2.0, fill_window=1.0,
                 raised_fill=0.15, retract_hop=1.0, wipe_short=1.0, ramp_start=False, unretract_less_tc=0.4,
-                travel_margin=0.2, travel_accel=10000, slope_speed=15.0, slope_flow=1.2, slope_z_offset=-0.03):
+                travel_margin=0.2, travel_accel=10000, slope_speed=15.0, slope_flow=1.2, slope_z_offset=-0.03,
+                self_stack=None):
     """Add non-planar overlay passes in AMS slot `slot` (1-based) to plate `plate` of a sliced *.gcode.3mf
     and write the result to out_path. ``batches``: None = one pass after the print; "auto" = passes during
     the print at heights chosen so every line fits the toolhead window; or a list of Z (each rounded up to
@@ -1615,7 +1681,7 @@ def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=1
                      max_drop=max_drop, batch_margin=batch_margin, cell=cell, bed=bed, surface_z=surface_z,
                      min_pass=min_pass, layer_tops=tops, min_fragment=min_fragment, wedge_fill=wedge_fill,
                      max_flow=max_flow, fill_window=fill_window, raised_fill=raised_fill,
-                     slope_z_offset=slope_z_offset)
+                     slope_z_offset=slope_z_offset, self_stack=self_stack)
     rep.slot = slot
     if not rep.paths:
         raise ValueError("no overlay path survived the collision check: " + rep.summary())
@@ -1776,10 +1842,13 @@ def move_samples(lines, start=0, step=0.1):
     return xyz, s[k, 6].astype(np.int64)
 
 
-def validate(gcode_3mf, plate=1, png=None, tool=None, report=None, height=None, cell=0.1):
+def validate(gcode_3mf, plate=1, png=None, tool=None, report=None, height=None, cell=0.1, self_check=False):
     """Parse a plate with overlay passes: md5, tool changes, overlay length, clearances of every pass
     against what was printed before it, and every later move (extrusion, travel, tool change) against the
-    beads already drawn. Optional PNG plot. Returns a dict."""
+    beads already drawn. Optional PNG plot. Returns a dict.
+    ``self_check``: also check each extrusion run against its own earlier bead where it comes back over
+    itself (``add_overlay(self_stack=...)``): keys self_min_clear / self_hits, and that bead counts as
+    support in the air figures."""
     tool = tool or Toolhead()
     with zipfile.ZipFile(gcode_3mf) as z:
         raw = z.read(f"Metadata/plate_{plate}.gcode")
@@ -1800,7 +1869,7 @@ def validate(gcode_3mf, plate=1, png=None, tool=None, report=None, height=None, 
     bedp = [tuple(map(float, p.split("x"))) for p in cfg.get("printable_area", "0x0,256x256").split(",")]
     bed = (max(p[0] for p in bedp), max(p[1] for p in bedp))
     paths, batch_of, pts_all, gaps, cones, bodies, tclear, gap_pts = [], [], [], [], [], [], [], []
-    gap_w, tclear_body = [], []
+    gap_w, tclear_body, self_cl = [], [], []
     # bead_pts: x, y, top, line the bead exists from, end line of its pass
     bead_pts, last_hf, pass_z, wmax = [], None, [], 0.0
     for k, (a, b) in enumerate(zip(starts, ends)):
@@ -1862,6 +1931,12 @@ def validate(gcode_3mf, plate=1, png=None, tool=None, report=None, height=None, 
             gap_w.append(np.concatenate([np.full(nq[j], ln3[j] / nq[j]) for j in range(len(ln3))]))
             q = np.vstack(q)
             sup = hf.at(q[:, :2]).astype(float)
+            if self_check:
+                skip = 2 * (tool.tip_radius + 0.125 + 0.5 * wd) + 0.25
+                sup = np.maximum(sup, _self_support(q, wd, False, skip))
+                pr = _self_pairs(q, False, 0.5 * wd + tool.tip_radius, skip)
+                if len(pr):
+                    self_cl.append(q[pr[:, 1], 2] - q[pr[:, 0], 2])
             if earlier:
                 e = np.vstack(earlier)
                 nb = cKDTree(e[:, :2]).query_ball_point(q[:, :2], 0.5 * wd)
@@ -1943,6 +2018,10 @@ def validate(gcode_3mf, plate=1, png=None, tool=None, report=None, height=None, 
         "same_pass_hits": own_hits, "hit_kinds": kinds,
         "slice_info_has_slot": bool(re.search(rf'<filament id="{tcs[-1] + 1 if tcs else 0}" ', si)),
     }
+    if self_check:
+        sc = np.concatenate(self_cl) if self_cl else np.zeros(0)
+        info["self_min_clear"] = float(sc.min()) if len(sc) else float("inf")
+        info["self_hits"] = int((sc < -1e-6).sum())
     if png:
         # the print without the overlay beads (they would hide the air under them in the profile)
         plain = list(lines)

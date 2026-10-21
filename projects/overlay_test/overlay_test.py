@@ -11,7 +11,16 @@ Bambu Studio CLI, then the black overlay (filament 1) is added in passes during 
     exports/overlay_test_end_only.gcode.3mf   + overlay, one pass after the print (comparison)
     renders/overlay_test_validation.png, renders/overlay_test_end_only_validation.png
 
-python overlay_test.py [--no-slice]      (--no-slice: reuse exports/sliced/overlay_test.gcode.3mf)
+Lettering comparison (``--lettering``, same sliced tile, only lettering on its flat part, passes "auto"):
+    exports/overlay_test_lettering.gcode.3mf
+    renders/overlay_test_lettering_validation.png, renders/overlay_test_lettering_zoom.png
+  A = the map's lettering now (Hershey Simplex, condensed 0.78, strokes as they are);
+  C = Hershey Script Simplex (text_paths.py, mode "script"): touching strokes chained, gaps up to
+      CONNECT_MAX x cap bridged by a visible straight connector, so a word is one line except after a
+      capital; the path rides over its own loops (add_overlay self_stack on these words).
+
+python overlay_test.py [--no-slice] [--lettering]   (--no-slice: reuse exports/sliced/overlay_test.gcode.3mf;
+                                                     --lettering: only the lettering comparison, no slicing)
 """
 import json
 import math
@@ -24,6 +33,7 @@ import numpy as np
 from HersheyFonts import HersheyFonts
 
 import bambu_slice
+from text_paths import glyph_strokes, word_paths
 from gcode_overlay import (Toolhead, add_overlay, item_transforms, object_bboxes, placement_from_bbox, to_bed,
                            validate)
 
@@ -60,6 +70,11 @@ WIDTH = 0.5           # overlay line width (adhesion before thinness; 0.45 print
 WEDGE_FILL = math.inf  # fill the air under the bead on slopes completely (the firm 2nd-test hill loop)
 MAX_FLOW = 3.0        # up to 3x the nominal bead, so <= 0.1 mm air stays under the centre on the hill
 NOZZLE_TEMP = None     # overlay nozzle temperature: None = the slicer's (220, default); A/B test later: 230 (+10, bond)
+# lettering comparison (--lettering): variant, word, cap, x0, baseline y0 (tile-local mm, all on the flat base,
+# relief < 0.1 mm within 1 mm of every word)
+LETTERING = (("A", "POLEN", 5.0, 3.0, 1.0), ("C", "Polen", 4.0, 25.0, 1.0), ("C", "Polen", 5.0, 3.0, 8.0),
+             ("C", "Peru", 5.0, 3.0, 15.0), ("A", "Peru", 5.0, 21.0, 15.0))
+CONNECT_MAX = 0.2      # C: connect chains whose gap is <= 0.2 x cap (1 mm at 5 mm) with a visible line
 
 
 def height(x, y):
@@ -196,9 +211,174 @@ def overlay_lines():
     return lines
 
 
+# --- lettering comparison -------------------------------------------------------------------------------
+def lettering_words():
+    """[(variant, word, cap, polylines (tile-local mm), text_paths stats)] for LETTERING."""
+    out = []
+    for var, word, cap, x0, y0 in LETTERING:
+        font, cond, mode = ("futural", 0.78, "strokes") if var == "A" else ("scripts", 1.0, "script")
+        paths, st = word_paths(glyph_strokes(word, cap, x0, y0, font, cond), mode, CONNECT_MAX * cap, cap=cap)
+        out.append((var, word, cap, paths, st))
+    return out
+
+
+def _inside(xy, box):
+    return bool(((xy[:, 0] >= box[0]) & (xy[:, 0] <= box[2]) & (xy[:, 1] >= box[1]) & (xy[:, 1] <= box[3])).all())
+
+
+def word_report(rep, boxes, tool):
+    """Per word box (bed mm): printed paths (= stroke starts; every path end retracts: 1.0 mm before a travel
+    >= 1 mm, else 0.4), printed mm, travel inside the word, dropped pieces, the extruded length that lies on
+    an earlier bead (own path further back, or an earlier path: centre within w / 2) and the length riding
+    raised on a bead (tip > surface + bead height + 0.1)."""
+    from scipy.spatial import cKDTree
+    res = [{"paths": 0, "retract_1.0": 0, "retract_0.4": 0, "mm": 0.0, "travel_mm": 0.0, "dropped": 0,
+            "dropped_mm": 0.0, "dropped_why": [], "on_bead_mm": 0.0, "raised_mm": 0.0} for _ in boxes]
+    order = [(xyz, w, k) for xyz, w, closed, k in rep.paths]
+    earlier = []
+    for i, (xyz, w, k) in enumerate(order):
+        sl = np.hypot(*np.diff(xyz[:, :2], axis=0).T)
+        wi = next((j for j, b in enumerate(boxes) if _inside(xyz[:, :2], b)), None)
+        on = np.zeros(len(xyz), bool)
+        if earlier:
+            e = np.vstack(earlier)
+            on |= np.isfinite(cKDTree(e).query(xyz[:, :2], distance_upper_bound=0.5 * w)[0])
+        arc = np.r_[0.0, np.cumsum(sl)]
+        pr = cKDTree(xyz[:, :2]).query_pairs(0.5 * w, output_type="ndarray")
+        if len(pr):
+            pr = pr[np.abs(arc[pr[:, 1]] - arc[pr[:, 0]]) > 2 * (tool.tip_radius + 0.25 + 0.5 * w)]
+            on[pr[:, 1]] = True
+        earlier.append(xyz[:, :2])
+        if wi is None:
+            continue
+        r = res[wi]
+        surf = rep.hf_final.at(xyz[:, :2])
+        raised = xyz[:, 2] - surf - rep.height > 0.1
+        r["paths"] += 1
+        r["mm"] += float(sl.sum())
+        r["on_bead_mm"] += float((sl * (on[1:] & on[:-1])).sum())
+        r["raised_mm"] += float((sl * (raised[1:] & raised[:-1])).sum())
+        nxt = order[i + 1][0] if i + 1 < len(order) and order[i + 1][2] == k else None
+        d = np.inf if nxt is None else float(np.hypot(*(nxt[0, :2] - xyz[-1, :2])))
+        r["retract_1.0" if d >= 1.0 else "retract_0.4"] += 1
+        if nxt is not None and _inside(nxt[:, :2], boxes[wi]):
+            r["travel_mm"] += d
+    for (pts, why), d in zip(rep.dropped, rep.drop_info):
+        wi = next((j for j, b in enumerate(boxes) if _inside(pts[:, :2], b)), None)
+        if wi is not None:
+            res[wi]["dropped"] += 1
+            res[wi]["dropped_mm"] += d["mm"]
+            res[wi]["dropped_why"].append(f"{d['why']} {d['mm']:.1f}")
+    return res
+
+
+def plot_lettering(png, rep, words, boxes, stats):
+    """Zoom on each word: bead footprint (grey), centre line per path (colour = drawing order within the
+    word), start (green dot), end (red x), riding on a bead (orange), dropped pieces (red dashed)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from shapely.geometry import LineString
+    from shapely.ops import unary_union
+    n = len(words)
+    fig, axs = plt.subplots(n, 1, figsize=(9, 3.0 * n))
+    pal = ["tab:blue", "tab:green", "tab:purple", "tab:brown", "tab:pink", "tab:olive", "tab:cyan", "tab:gray"]
+    for ax, (var, word, cap, _, st), box, ws in zip(np.atleast_1d(axs), words, boxes, stats):
+        mine = [(xyz, w) for xyz, w, _, _ in rep.paths if _inside(xyz[:, :2], box)]
+        if mine:
+            u = unary_union([LineString(xyz[:, :2]).buffer(0.5 * w, cap_style=1) for xyz, w in mine])
+            for g in getattr(u, "geoms", [u]):
+                x, y = g.exterior.xy
+                ax.fill(x, y, color="0.8", lw=0)
+                for h in g.interiors:
+                    x, y = h.xy
+                    ax.fill(x, y, color="white", lw=0)
+        for j, (xyz, w) in enumerate(mine):
+            c = pal[j % len(pal)]
+            ax.plot(xyz[:, 0], xyz[:, 1], "-", color=c, lw=1.0)
+            surf = rep.hf_final.at(xyz[:, :2])
+            rz = xyz[:, 2] - surf - rep.height > 0.1
+            ax.plot(np.where(rz, xyz[:, 0], np.nan), np.where(rz, xyz[:, 1], np.nan), "-", color="orange",
+                    lw=2.2, alpha=0.8)
+            ax.plot(*xyz[0, :2], "o", color="green", ms=5)
+            ax.plot(*xyz[-1, :2], "x", color="red", ms=6)
+            ax.annotate(str(j + 1), xyz[0, :2], xytext=(3, 3), textcoords="offset points", fontsize=7)
+        for pts, why in rep.dropped:
+            if _inside(pts[:, :2], box):
+                ax.plot(pts[:, 0], pts[:, 1], "--", color="red", lw=1.2)
+        ax.set_xlim(box[0] - 0.5, box[2] + 0.5)
+        ax.set_ylim(box[1] - 0.5, box[3] + 0.5)
+        ax.set_aspect("equal")
+        ax.grid(alpha=0.2)
+        ax.set_title(f"{var} '{word}' {cap:g} mm: {ws['paths']} stroke starts, {max(ws['paths'] - 1, 0)} pen-ups "
+                     f"in the word, {ws['mm']:.1f} mm, dropped {ws['dropped']} ({ws['dropped_mm']:.1f} mm), "
+                     f"on a bead {ws['on_bead_mm']:.1f} mm; connectors {st['connectors']} "
+                     f"({st['connector_mm']:.1f} mm), dots {st['dots']}, bars {st['bars']}", fontsize=8)
+    fig.suptitle("lettering paths (bed mm): grey = 0.5 mm bead, colour = path in drawing order, green o start, "
+                 "red x end, orange = riding on a bead, red dashed = dropped", fontsize=8)
+    fig.tight_layout()
+    fig.savefig(png, dpi=150)
+    plt.close(fig)
+
+
+def lettering_main():
+    proj = os.path.join(OUT, f"{NAME}.3mf")
+    sliced = os.path.join(OUT, "sliced", f"{NAME}.gcode.3mf")
+    if not os.path.exists(sliced):
+        raise SystemExit("run overlay_test.py once without --lettering first (slices the tile)")
+    bb = object_bboxes(sliced, 1)[NAME]
+    m = placement_from_bbox((0.0, 0.0, SIZE, SIZE), bb)
+    m_item = item_transforms(proj)[NAME]
+    assert np.allclose(to_bed([[0, 0], [SIZE, SIZE]], m), to_bed([[0, 0], [SIZE, SIZE]], m_item), atol=0.01)
+    words = lettering_words()
+    polylines, boxes, self_boxes = [], [], []
+    for var, word, cap, paths, st in words:
+        bed = [to_bed(p, m) for p in paths]
+        polylines += [(b, None) for b in bed]
+        a = np.vstack(bed)
+        box = (*(a.min(axis=0) - 0.6), *(a.max(axis=0) + 0.6))
+        boxes.append(box)
+        if var == "C":
+            self_boxes.append(box)
+    for i in range(len(boxes)):
+        for j in range(i):
+            a, b = boxes[i], boxes[j]
+            assert a[2] < b[0] or b[2] < a[0] or a[3] < b[1] or b[3] < a[1], ("words overlap", i, j)
+    tool = Toolhead()
+    dst = os.path.join(OUT, f"{NAME}_lettering.gcode.3mf")
+    rep = add_overlay(sliced, dst, 1, polylines, slot=OVERLAY, width=WIDTH, height=0.25, tool=tool,
+                      wedge_fill=WEDGE_FILL, max_flow=MAX_FLOW, colour=COLOURS[OVERLAY - 1], tray_id=FILAMENT_ID,
+                      batches="auto", nozzle_temp=NOZZLE_TEMP, self_stack=self_boxes)
+    print(f"{os.path.basename(dst)}: {rep.summary()}")
+    for p in rep.passes:
+        print(f"  pass after z={p['z']:.2f} (layer {p['layer']}{', final' if p['final'] else ''}): {p['paths']} paths, "
+              f"{p['mm']:.1f} mm, {p['changes']} tool changes, air max {p['air_max']:.2f}, "
+              f"> 0.1 mm over {p['air_over_0.1_mm']:.1f} mm")
+    png = os.path.join(REN, f"{NAME}_lettering_validation.png")
+    info = validate(dst, 1, png=png, tool=tool, report=rep, self_check=True)
+    print("  validate:", ", ".join(f"{k}={v:.2f}" if isinstance(v, float) else f"{k}={v}" for k, v in info.items()))
+    stats = word_report(rep, boxes, tool)
+    print(f"  {'var':3s} {'word':6s} {'cap':>4s} | {'glyph strokes':>13s} {'dots':>4s} {'bars':>4s} {'chains':>6s} "
+          f"{'conn':>4s} | {'starts':>6s} {'pen-ups':>7s} {'retr 1.0/0.4':>12s} {'mm':>6s} {'travel':>6s} "
+          f"{'dropped':>8s} {'on bead':>7s} {'raised':>6s}")
+    for (var, word, cap, _, st), ws in zip(words, stats):
+        print(f"  {var:3s} {word:6s} {cap:4.1f} | {st['strokes']:13d} {st['dots']:4d} {st['bars']:4d} "
+              f"{st['chains']:6d} {st['connectors']:4d} | {ws['paths']:6d} {max(ws['paths'] - 1, 0):7d} "
+              f"{ws['retract_1.0']:5d} / {ws['retract_0.4']:<4d} {ws['mm']:6.1f} {ws['travel_mm']:6.1f} "
+              f"{ws['dropped']:2d} {ws['dropped_mm']:4.1f}mm {ws['on_bead_mm']:7.1f} {ws['raised_mm']:6.1f}"
+              + (f"  dropped: {', '.join(ws['dropped_why'])}" if ws["dropped_why"] else ""))
+    zoom = os.path.join(REN, f"{NAME}_lettering_zoom.png")
+    plot_lettering(zoom, rep, words, boxes, stats)
+    print("  renders:", png, zoom)
+    return rep, info, stats
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(REN, exist_ok=True)
+    if "--lettering" in sys.argv:
+        lettering_main()
+        return
     proj = os.path.join(OUT, f"{NAME}.3mf")
     sliced = os.path.join(OUT, "sliced", f"{NAME}.gcode.3mf")
     if "--no-slice" not in sys.argv:
