@@ -79,8 +79,15 @@ TERRAIN_ERR = 0.02      # ... on the relief (well below one 0.08 mm layer)
 GRATICULE = 30.0        # deg, black lines on the ocean (seams are black anyway)
 
 # water and lettering
-LAKE_RECESS = 0.4       # lake surface below its shore level (flat, to paint)
-LAKE_MIN_AREA = 3.0     # mm^2
+LAKE_RECESS = 0.4       # lake surface below its shore level (flat) for lakes at LAKE_HIGH or more
+LAKE_HIGH = 1000.0      # m: a lake whose shore lies lower goes down to the ocean surface (OCEAN_T): its floor is
+#   printed in the ocean's blue layers (no extra tool change). Higher lakes (Victoria, Titicaca, Tibet): recess
+#   LAKE_RECESS below the shore, blue modifier LAKE_BLUE deep on blue-set plates, land colour on white plates
+LAKE_BLUE = 0.6         # mm: depth of the blue lake modifier below a high lake's surface (blue-set plates)
+LAKE_MIN_AREA = 8.0     # mm^2 after LAKE_CLOSE / LAKE_OPEN (smaller lakes would be specks / pin holes)
+LAKE_CLOSE = 3          # cells: per lake closing (the arms of a lake district merge into one clean shape)
+LAKE_OPEN = 2           # cells: opening (narrower than ~1 mm: left out, a pit that narrow does not print)
+LAKE_MIN_AREA_PLAN = 3.0   # mm^2: lakes the partition keeps its seams out of (unchanged, same plates)
 RIVER_DEPTH = 0.5       # groove depth
 RIVER_MAX_RANK = 4      # Natural Earth scalerank <= this
 INLAY_DEPTH = 0.6       # black inlay: top 0.6 mm, but not below Z_SPLIT (ocean: 0.4 mm)
@@ -287,13 +294,38 @@ def peak_elevation(dem, dlat, dlon, elev_mean):
     return np.maximum(elev_mean, cone)
 
 
-def water_rasters(land):
-    """Lake id raster (only on land, small lakes dropped) and river cells (grooves)."""
-    lakes = rasterize(list(enumerate(load_features("ne_50m_lakes.geojson"), start=1)))
-    lakes[~land] = 0
+def _disk(r):
+    y, x = np.mgrid[-r:r + 1, -r:r + 1]
+    return x * x + y * y <= r * r + 0.5
+
+
+def _min_area(lakes, amin):
     lab, n = ndimage.label(lakes > 0)
     sizes = ndimage.sum(lakes > 0, lab, np.arange(1, n + 1)) * CELL * CELL
-    lakes[~np.isin(lab, np.nonzero(sizes >= LAKE_MIN_AREA)[0] + 1)] = 0
+    return np.where(np.isin(lab, np.nonzero(sizes >= amin)[0] + 1), lakes, 0)
+
+
+def water_rasters(land):
+    """Lake id raster (only on land; per lake closed by LAKE_CLOSE and opened by LAKE_OPEN, then lakes under
+    LAKE_MIN_AREA dropped), river cells (grooves), and the water mask the partition plans around (lakes of
+    LAKE_MIN_AREA_PLAN as before, so the plates stay the same)."""
+    raw = rasterize(list(enumerate(load_features("ne_50m_lakes.geojson"), start=1)))
+    raw[~land] = 0
+    plan = _min_area(raw, LAKE_MIN_AREA_PLAN)
+    lakes = np.zeros_like(raw)
+    pad = LAKE_CLOSE + LAKE_OPEN + 2
+    for i, sl in enumerate(ndimage.find_objects(raw), start=1):
+        if sl is None:
+            continue
+        sl = tuple(slice(max(a.start - pad, 0), a.stop + pad) for a in sl)
+        m = raw[sl] == i
+        if LAKE_CLOSE:
+            m = ndimage.binary_closing(m, _disk(LAKE_CLOSE)) & land[sl]
+        if LAKE_OPEN:
+            m = ndimage.binary_opening(m, _disk(LAKE_OPEN))
+        o = lakes[sl]
+        o[m & (o == 0)] = i
+    lakes = _min_area(lakes, LAKE_MIN_AREA)
     img = Image.new("1", (NC, NR), 0)
     draw = ImageDraw.Draw(img)
     for ft in load_features("ne_50m_rivers_lake_centerlines.geojson"):
@@ -307,21 +339,26 @@ def water_rasters(land):
             if len(pts) > 1:
                 draw.line(pts, fill=1, width=GAP_CELLS, joint="curve")
     rivers = np.array(img, dtype=bool) & land & (lakes == 0)
-    return lakes, rivers
+    return lakes, rivers, (plan > 0) | (np.array(img, dtype=bool) & land & (plan == 0))
 
 
 def cell_heights(land, elev, lakes, rivers):
-    """Per-cell z plus lowered cells: lakes flat at shore level - recess, rivers as groove."""
+    """Per-cell z plus lowered cells: lakes flat (shore below LAKE_HIGH: at the ocean surface, else
+    LAKE_RECESS below the shore level), rivers as groove. Also {lake id: (shore elevation m, shore z, floor z,
+    area mm^2)}."""
     z = np.where(land, elev_to_z(elev), OCEAN_T)
     low = np.full(z.shape, np.inf)
+    levels = {}
     for lid in np.unique(lakes[lakes > 0]):
         m = lakes == lid
         shore = ndimage.binary_dilation(m, iterations=2) & ~m & land & (lakes == 0)
         lvl = float(np.median(z[shore])) if shore.any() else BASE
+        e = float(np.median(elev[shore])) if shore.any() else 0.0
         z[m] = lvl
-        low[m] = lvl - LAKE_RECESS
+        low[m] = OCEAN_T if e < LAKE_HIGH else lvl - LAKE_RECESS
+        levels[int(lid)] = (e, lvl, float(low[m][0]), float(m.sum() * CELL * CELL))
     low[rivers] = np.minimum(low[rivers], z[rivers] - RIVER_DEPTH)
-    return z, low
+    return z, low, levels
 
 
 # --- plates ------------------------------------------------------------------
@@ -860,7 +897,7 @@ def plate_lines(plate, country, lakes, lon, lat):
     def cond(pa, ca, la, ga, wa, ta, pb, cb, lb, gb, wb, tb):
         # seams are black only over the ocean; on land a seam is a border line or invisible
         return (((pa == 0) != (pb == 0)) | ((pa > 0) & (pb > 0) & (wa == 2) & (wb == 2) & (pa != pb))
-                | ((wa == 1) & (wb == 1) & ((ca != cb) | (la != lb)))
+                | ((wa == 1) & (wb == 1) & (ca != cb))          # no lake outlines (lakes are pits / blue)
                 | ((ta == 2) & (tb == 2) & (ga != gb)))
     pp, cp, lp, wp = (np.pad(r, 1).ravel() for r in (plate, country, lakes, wet))
 
@@ -992,6 +1029,33 @@ def build_plate(plate, k, zc, level, level_z, paint, black):
         (obj["iv"], obj["if"]), (obj["dv"], obj["df"]) = prism_mesh([black], zc, INLAY_DEPTH, Z_SPLIT)
         assert check_watertight(obj["if"]), f"plate {k} line modifier not watertight"
     return obj
+
+
+def lake_modifier(plate, k, lakes, high_ids, levels):
+    """Blue modifier for the high lakes (>= LAKE_HIGH) of plate k: per lake a prism over its cells from
+    LAKE_BLUE below its flat floor to 1 mm above it (above the floor there is only the shore, outside)."""
+    vs, fs, n = [], [], 0
+    sl = plate_slice(plate, k)
+    for lid in high_ids:
+        m = (lakes[sl] == lid) & (plate[sl] == k)
+        if not m.any():
+            continue
+        r, c = np.nonzero(m)
+        r, c = r + sl[0].start, c + sl[1].start
+        x0, y1 = X0 + c * CELL, Y0 - r * CELL
+        poly = shapely.union_all(shapely.box(x0, y1 - CELL, x0 + CELL, y1))
+        mesh, _ = prism_mesh([poly], levels[lid][2], LAKE_BLUE)
+        if mesh is None:
+            continue
+        v, f = mesh
+        vs.append(v)
+        fs.append(f + n)
+        n += len(v)
+    if not vs:
+        return None
+    v, f = np.vstack(vs).astype(np.float32), np.vstack(fs).astype(np.int32)
+    assert check_watertight(f), f"plate {k} lake modifier not watertight"
+    return v, f
 
 
 def fix_saddles(zb, inside, free, rounds=50):
@@ -1162,8 +1226,8 @@ def main(argv=None):
     # partition
     steep_m = (ndimage.maximum_filter(elev, 9) - ndimage.minimum_filter(elev, 9)) > 600
     tiles, _ = WP.plan(GRID, lon, lat, land, ocean, high, steep_m, LAT_MIN)
-    lakes, rivers = water_rasters(land)
-    tile, plate = WP.plate_raster(GRID, tiles, lon, lat, country, inside, elev=elev, water=(lakes > 0) | rivers,
+    lakes, rivers, plan_water = water_rasters(land)
+    tile, plate = WP.plate_raster(GRID, tiles, lon, lat, country, inside, elev=elev, water=plan_water,
                                   log=log)
     ids = [int(k) for k in np.unique(plate[plate > 0])]
     white = {k: bool(tiles[k - 1]["white"]) for k in ids}
@@ -1171,7 +1235,7 @@ def main(argv=None):
 
     # heights, lines, names
     lake = lakes > 0
-    zcell, low = cell_heights(land, elev, lakes, rivers)
+    zcell, low, lake_levels = cell_heights(land, elev, lakes, rivers)
     band_z = [snap_layer(float(elev_to_z(e))) for e in BAND_ELEV]
     lines, dev = plate_lines(plate, country, lakes, lon, lat)
     wet_lines = rasterize_lines([it for v in lines.values() for it in v if it[2] in (1, 5)], 1)
@@ -1217,7 +1281,7 @@ def main(argv=None):
         info = plate_info(ids, plate, tile, tiles, white, country, land, ocean, high, names, feats, zcell, zc,
                           lines, seams, links, anchors, area, band_z, zmax_black, {})
         render_overview(plate, land, ocean, seams, tile, country, info, anchors, ids)
-        render_top(plate, zcell, lake, lines, info, band_z, mode)
+        render_top(plate, np.minimum(zcell, low), lakes, lake_levels, lines, info, band_z, mode)
         log("overview and top-view renders written")
         return
 
@@ -1227,12 +1291,18 @@ def main(argv=None):
     shore = ocean & ndimage.binary_dilation(land, np.ones((3, 3), bool))
     paint = np.where(lake, 2, np.where(shore, 3, np.where(ocean, 1, 0))).astype(np.int8)
     objs = {}
+    high_ids = [i for i, v in lake_levels.items() if v[0] >= LAKE_HIGH]
     for k in ids:
         if only and k not in only:
             continue
         black = buffer_lines(inlay[k]) if inlay.get(k) else None
         objs[k] = build_plate(plate, k, zc, level, level_z, paint, black)
         mod = f", modifier {len(objs[k]['if'])}" if "if" in objs[k] else ""
+        if not white[k]:                         # high lakes: blue modifier (same slot as the ocean)
+            bl = lake_modifier(plate, k, lakes, high_ids, lake_levels)
+            if bl is not None:
+                objs[k]["bv"], objs[k]["bf"] = bl
+                mod += f", blue lake modifier {len(bl[1])}"
         log(f"plate {k}: {len(objs[k]['f'])} triangles{mod}")
 
     info = plate_info(ids, plate, tile, tiles, white, country, land, ocean, high, names, feats, zcell, zc, lines,
@@ -1240,8 +1310,18 @@ def main(argv=None):
     checks = plate_checks(ids, info, objs, plate, zcell, level, level_z, anchors, lines, band_z)
     for k, c in checks.items():
         info[k]["checks"] = c
+    names_l = {i: (ft["properties"].get("name") or ft["properties"].get("name_de") or "")
+               for i, ft in enumerate(load_features("ne_50m_lakes.geojson"), start=1)}
+    for k in ids:                                # lakes per plate: id, name, shore m, shore z, floor z, mm^2, high
+        lk = np.unique(lakes[(plate == k) & (lakes > 0)])
+        info[k]["lakes"] = [[int(i), names_l.get(int(i), ""), *[round(v, 3) for v in lake_levels[int(i)]],
+                             lake_levels[int(i)][0] >= LAKE_HIGH] for i in lk]
+    hi = [(k, l[1] or l[0], round(l[2])) for k in ids for l in info[k]["lakes"] if l[-1]]
+    pit = max((l[3] - l[4], k, l[1] or l[0]) for k in ids for l in info[k]["lakes"]) if lake_levels else None
+    log(f"lakes: {len(lake_levels)} (>= {LAKE_MIN_AREA} mm^2), high (>= {LAKE_HIGH:.0f} m, blue modifier / recess): "
+        f"{hi}; deepest pit {pit}")
     write_outputs(tag, mode, ids, plate, tile, text, lake, rivers, lines, links, anchors, info, objs, band_z,
-                  level_z, weld)
+                  level_z, weld, lakes)
     n_ov = write_overlay_lines(tag, ids, lines, info, objs)
     log(f"overlay lines: {n_ov} plate files in exports/overlay_lines{tag}/")
     print_checks(checks, info)
@@ -1250,7 +1330,7 @@ def main(argv=None):
     if mode == BLACK_MODE:                       # the partition is the same in test runs
         render_overview(plate, land, ocean, seams, tile, country, info, anchors, ids)
     if not only:
-        render_top(plate, zcell, lake, lines, info, band_z, mode)
+        render_top(plate, np.minimum(zcell, low), lakes, lake_levels, lines, info, band_z, mode)
     log("done")
 
 
@@ -1335,7 +1415,7 @@ def plate_info(ids, plate, tile, tiles, white, country, land, ocean, high, names
 
 # --- outputs -----------------------------------------------------------------------
 def write_outputs(tag, mode, ids, plate, tile, text, lake, rivers, lines, links, anchors, info, objs, band_z,
-                  level_z, weld):
+                  level_z, weld, lake_id):
     arrays = {}
     for k in ids:
         M = np.array(info[k]["bed_transform"])
@@ -1347,12 +1427,14 @@ def write_outputs(tag, mode, ids, plate, tile, text, lake, rivers, lines, links,
             arrays[f"P{k}_lstart"] = np.cumsum([0] + [len(it[0]) for it in items]).astype(np.int64)
             arrays[f"P{k}_lw"] = np.array([it[1] for it in items], np.float32)
             arrays[f"P{k}_lkind"] = np.array([it[2] for it in items], np.int8)
-        for key in ("v", "f", "flags", "iv", "if", "dv", "df"):
+        for key in ("v", "f", "flags", "iv", "if", "dv", "df", "bv", "bf"):
             if k in objs and key in objs[k]:
                 arrays[f"P{k}_{key}"] = objs[k][key]
     meta = {"black_mode": mode, "peak_mode": PEAK_MODE, "band_elev_m": BAND_ELEV, "band_z": band_z,
             "ocean_t": OCEAN_T, "base": BASE, "z_split": Z_SPLIT, "layer_ranges": LAYER_RANGES,
             "inlay_depth": INLAY_DEPTH, "groove": [GROOVE_W, GROOVE_DEPTH], "weld_chamfer": WELD_CHAMFER,
+            "lake": {"high_m": LAKE_HIGH, "recess": LAKE_RECESS, "blue_depth": LAKE_BLUE, "min_area": LAKE_MIN_AREA,
+                     "plate_lakes": "[id, name, shore m, shore z, floor z, mm^2, high] (lake_id raster)"},
             "level_z": level_z, "insert": {"d": INSERT_D, "depth": INSERT_DEPTH, "od": INSERT_OD},
             "line_kinds": LINE_KINDS, "plates": {str(k): info[k] for k in ids},
             "frames": "meshes / lxy: global map mm (x right, y up, origin at 0 deg / equator); lbed: bed mm via "
@@ -1360,7 +1442,7 @@ def write_outputs(tag, mode, ids, plate, tile, text, lake, rivers, lines, links,
                       "polyline i = l*[lstart[i]:lstart[i+1]], width lw[i], kind lkind[i] (line_kinds)"}
     np.savez_compressed(os.path.join(OUT, f"plates{tag}.npz"), **arrays, meta=json.dumps(meta),
                         plate_raster=plate.astype(np.int16), tile_raster=tile.astype(np.int16), text=text,
-                        lake=lake, rivers=rivers, weld=weld,
+                        lake=lake, lake_id=lake_id.astype(np.int16), rivers=rivers, weld=weld,
                         links=np.array([(x, y, 0 if ax == "x" else 1) for _, x, y, ax in links]),
                         anchors=np.array([(k, x, y) for k, pts in anchors.items() for x, y in pts]),
                         outline=outline_mm(), extent=np.array([X0, X0 + NC * CELL, Y0 - NR * CELL, Y0]))
@@ -1644,13 +1726,16 @@ def render_overview(plate, land, ocean, seams, tile, country, info, anchors, ids
 TOP_COLOURS = {"green": "#5E8C4A", "brown": "#B08A5A", "white": "#F4F4F2", "blue": "#1E4A73", "black": "#161616",
                "lake": "#3A7CC0"}
 TOP_CROPS = {"europa": (-12.0, 42.0, 34.0, 62.0), "suedostasien": (92.0, 132.0, -12.0, 24.0),
-             "anden": (-84.0, -56.0, -40.0, 0.0)}
+             "anden": (-84.0, -56.0, -40.0, 0.0), "skandinavien": (4.0, 40.0, 54.0, 71.0),
+             "grosse_seen": (-95.0, -72.0, 40.0, 52.0), "ostafrika": (27.0, 38.0, -10.0, 4.0),
+             "baikal": (98.0, 114.0, 48.0, 58.0)}
 
 
-def render_top(plate, zcell, lake, lines, info, band_z, mode, px_full=8, px_crop=24):
-    """Top view as printed: per plate its AMS colours by height (blue set / white set), lakes, a light
-    hillshade, all black lines and lettering at their real widths (inlay/groove/overlay all look the same
-    from above). Full map + TOP_CROPS close-ups -> renders/world_map_plates_top*.png."""
+def render_top(plate, zcell, lakes, lake_levels, lines, info, band_z, mode, px_full=8, px_crop=24):
+    """Top view as printed: per plate its AMS colours by the printed surface height `zcell` (blue set /
+    white set; lake floors and river grooves at their own height), high lakes blue on blue-set plates, a light
+    hillshade (pits show their walls), all black lines and lettering at their real widths (inlay/groove/overlay
+    all look the same from above). Full map + TOP_CROPS close-ups -> renders/world_map_plates_top*.png."""
     def hexrgb(h):
         return np.array([int(h[i:i + 2], 16) for i in (1, 3, 5)], float)
     rgb = np.ones(plate.shape + (3,)) * 255
@@ -1658,7 +1743,9 @@ def render_top(plate, zcell, lake, lines, info, band_z, mode, px_full=8, px_crop
         m = plate == k
         for z0, _, name in i["colour_ranges"]:
             rgb[m & ((zcell > z0 + 1e-4) | (z0 == 0))] = hexrgb(TOP_COLOURS[name])
-    rgb[lake & (plate > 0)] = hexrgb(TOP_COLOURS["lake"])
+    high = [i for i, v in lake_levels.items() if v[0] >= LAKE_HIGH]
+    blue_set = [k for k, i in info.items() if any(c[2] == "blue" for c in i["colour_ranges"])]
+    rgb[np.isin(lakes, high) & np.isin(plate, blue_set)] = hexrgb(TOP_COLOURS["blue"])
     gy, gx = np.gradient(zcell.astype(float), CELL)
     shade = np.clip(1 + 0.35 * (-gx + gy) / np.sqrt(1 + gx ** 2 + gy ** 2), 0.6, 1.25)
     rgb = np.clip(rgb * np.where(plate > 0, shade, 1)[..., None], 0, 255).astype(np.uint8)
