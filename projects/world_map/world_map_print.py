@@ -57,6 +57,8 @@ SLICED = os.path.join(WORK, "sliced")
 FERTIG = os.path.join(EXP, "fertig")
 SINGLE = os.path.join(FERTIG, "einzeln")
 MERGED = os.path.join(FERTIG, "Weltkarte_alle.gcode.3mf")
+PLATE_FINAL = os.path.join(WORK, "final")      # single-plate beds: per-plate result, copied to fertig/einzeln/Bkk
+BEDS_JSON = os.path.join(WORK, "beds.json")    # world_map_beds.py
 REN = os.path.join(HERE, "renders", "druck")
 TEMPLATE = os.path.join(HERE, "templates", "project_settings.config")
 
@@ -128,6 +130,37 @@ def plate_frame(d, meta, k):
     return info, loc, f, (0.0, 0.0, float(loc[:, 0].max()), float(loc[:, 1].max())), inside
 
 
+def rot_xy(xy, w, h, r):
+    """Plate-local XY (bbox [0, w] x [0, h]) rotated by r * 90 deg CCW and shifted back to a bbox at the origin."""
+    xy = np.asarray(xy, float)
+    x, y = xy[..., 0], xy[..., 1]
+    out = ((x, y), (h - y, x), (w - x, h - y), (y, w - x))[r % 4]
+    return np.stack(out, axis=-1)
+
+
+def rot_dims(w, h, r):
+    return (h, w) if r % 2 else (w, h)
+
+
+def unrot_xy(xy, w, h, r):
+    return rot_xy(xy, *rot_dims(w, h, r), (4 - r) % 4)
+
+
+def plate_obj(d, meta, k, rot=0):
+    """One plate as a bed object: mesh and lake modifier rotated by rot * 90 deg (bbox at the origin), the
+    unrotated footprint test (overlay lines are in the unrotated plate-local frame) and the rotated dims."""
+    info, v, f, bbox, inside = plate_frame(d, meta, k)
+    w, h = bbox[2], bbox[3]
+    lake = lake_modifier(d, meta, k)
+    if rot:
+        v = np.column_stack([rot_xy(v[:, :2], w, h, rot), v[:, 2]])
+        if lake is not None:
+            lake = (np.column_stack([rot_xy(lake[0][:, :2], w, h, rot), lake[0][:, 2]]), lake[1])
+    n_col = sum(c[0] < info["max_z"] - 1e-6 for c in info["colour_ranges"])
+    return {"k": k, "key": f"P{k:02d}", "info": info, "v": v, "f": f, "bbox": bbox, "inside": inside, "rot": rot,
+            "dims": rot_dims(w, h, rot), "lake": lake, "n_col": n_col}
+
+
 # --- placement ------------------------------------------------------------------------------------------------
 def footprint_grid(inside, bbox, step=1.0):
     """Occupancy of the plate on a 1 mm grid of its local bbox (any cell touched)."""
@@ -191,11 +224,12 @@ def place(fp, bbox, cfg, tower=True):
 
 
 # --- project 3MF ------------------------------------------------------------------------------------------------
-def ranges(info, meta):
-    """[(z0, z1, extruder, layer height)] from the layer plan and the plate's colour ranges."""
+def ranges(info, meta, max_z=None):
+    """[(z0, z1, extruder, layer height)] from the layer plan and the plate's colour ranges (global heights:
+    the same for every plate of a colour set; max_z: the tallest plate on the bed)."""
     lr = [(z0, hh) for z0, hh in meta["layer_ranges"] if z0 > 0.0]          # first layer: initial height
     col = info["colour_ranges"]
-    top = max(60.0, info["max_z"] + 5.0)
+    top = max(60.0, (info["max_z"] if max_z is None else max_z) + 5.0)
     edges = sorted({0.0, top} | {round(z0, 3) for z0, _ in lr[1:]} | {round(c[0], 3) for c in col if 0 < c[0] < top})
     out = []
     for a, b in zip(edges[:-1], edges[1:]):
@@ -205,7 +239,7 @@ def ranges(info, meta):
     return out
 
 
-def project_settings(info, meta, tower):
+def project_settings(tower, layer_fine):
     with open(TEMPLATE, encoding="utf-8") as fh:
         cfg = json.load(fh)
     n = len(FILAMENTS)
@@ -227,7 +261,7 @@ def project_settings(info, meta, tower):
                                        else FLUSH_TO_WHITE if b == SLOT["white"] else FLUSH)
                                    for a in range(1, n + 1) for b in range(1, n + 1)]
     cfg["wall_generator"] = "arachne"
-    cfg["layer_height"] = str(meta["layer_ranges"][-2][1])           # fine layer (ranges cover everything)
+    cfg["layer_height"] = str(layer_fine)                           # fine layer (ranges cover everything)
     cfg["enable_prime_tower"] = "1" if tower else "0"
     cfg["enable_wrapping_detection"] = "1" if tower else "0"      # else the CLI drops the tower
     if tower:
@@ -275,68 +309,78 @@ def lake_modifier(d, meta, k):
     return np.column_stack([bv[:, :2] @ M[:, :2].T + M[:, 2] - lo, bv[:, 2]]), d[f"P{k}_bf"]
 
 
-def write_project(path, k, info, meta, v, f, offset, tower, lake=None):
-    """lake: (verts, faces) of the blue lake modifier (plate-local, extruder = blue slot) or None."""
-    obj_name, plate_name = f"P{k:02d}", escape(info["name"])
-    assert _watertight(f), f"{obj_name}: mesh not watertight"
-    assert abs(v[:, 2].min()) < 1e-4, f"{obj_name}: mesh does not start at z 0"
-    meshes = _mesh_obj(1, v, f)
-    lake_comp = lake_part = ""
-    if lake is not None:
-        assert _watertight(lake[1]), f"{obj_name}: lake modifier not watertight"
-        meshes += _mesh_obj(3, *lake)
-        lake_comp = (f'    <component p:path="/3D/Objects/object_1.model" objectid="3" p:UUID="{uuid.uuid4()}" '
-                     'transform="1 0 0 0 1 0 0 0 1 0 0 0"/>\n')
-        lake_part = ('    <part id="3" subtype="modifier_part">\n      <metadata key="name" value="Seen blau"/>\n'
-                     '      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>\n'
-                     f'      <metadata key="extruder" value="{SLOT["blue"]}"/>\n'
-                     f'      <mesh_stat face_count="{len(lake[1])}" edges_fixed="0" degenerate_facets="0" '
-                     'facets_removed="0" facets_reversed="0" backwards_edges="0"/>\n    </part>\n')
-    obj = (f'<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" {NS}>\n'
-           ' <metadata name="BambuStudio:3mfVersion">1</metadata>\n <resources>\n' + meshes
-           + ' </resources>\n <build/>\n</model>\n')
+def write_project(path, title, objs, rng, tower, layer_fine):
+    """Project 3MF with one object per plate. objs: [(object name, part name, verts, faces, offset, lake)], verts in
+    the object's frame (bbox at the origin), offset = bed position of that origin; lake: (verts, faces) of the
+    blue lake modifier (same frame, extruder = blue slot) or None. rng: shared height ranges [(z0, z1, ext, lh)].
+    Ids: plate meshes 1..n (= the object's index, used by layer_config_ranges), lake meshes n+1..2n, objects
+    2n+1..3n, each object's meshes in 3D/Objects/object_<i>.model."""
+    n = len(objs)
+    base_ext = rng[0][2]
+    files, comps, items, conf, inst = {}, [], [], [], []
+    for j, (obj_name, part_name, v, f, offset, lake) in enumerate(objs):
+        mid, lid, tid = j + 1, n + j + 1, 2 * n + j + 1
+        assert _watertight(f), f"{obj_name}: mesh not watertight"
+        assert abs(v[:, 2].min()) < 1e-4, f"{obj_name}: mesh does not start at z 0"
+        fname = f"/3D/Objects/object_{j + 1}.model"
+        meshes = _mesh_obj(mid, v, f)
+        lake_comp = lake_part = ""
+        if lake is not None:
+            assert _watertight(lake[1]), f"{obj_name}: lake modifier not watertight"
+            meshes += _mesh_obj(lid, *lake)
+            lake_comp = (f'    <component p:path="{fname}" objectid="{lid}" p:UUID="{uuid.uuid4()}" '
+                         'transform="1 0 0 0 1 0 0 0 1 0 0 0"/>\n')
+            lake_part = (f'    <part id="{lid}" subtype="modifier_part">\n      <metadata key="name" value="Seen blau"/>\n'
+                         '      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>\n'
+                         f'      <metadata key="extruder" value="{SLOT["blue"]}"/>\n'
+                         f'      <mesh_stat face_count="{len(lake[1])}" edges_fixed="0" degenerate_facets="0" '
+                         'facets_removed="0" facets_reversed="0" backwards_edges="0"/>\n    </part>\n')
+        files[fname] = (f'<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" {NS}>\n'
+                        ' <metadata name="BambuStudio:3mfVersion">1</metadata>\n <resources>\n' + meshes
+                        + ' </resources>\n <build/>\n</model>\n')
+        comps.append(f'  <object id="{tid}" p:UUID="{uuid.uuid4()}" type="model">\n   <components>\n'
+                     f'    <component p:path="{fname}" objectid="{mid}" p:UUID="{uuid.uuid4()}" '
+                     'transform="1 0 0 0 1 0 0 0 1 0 0 0"/>\n' + lake_comp + '   </components>\n  </object>\n')
+        items.append(f'  <item objectid="{tid}" p:UUID="{uuid.uuid4()}" '
+                     f'transform="1 0 0 0 1 0 0 0 1 {offset[0]:.3f} {offset[1]:.3f} 0" printable="1"/>\n')
+        conf.append(f'  <object id="{tid}">\n    <metadata key="name" value="{obj_name}"/>\n'
+                    f'    <metadata key="extruder" value="{base_ext}"/>\n'
+                    f'    <part id="{mid}" subtype="normal_part">\n'
+                    f'      <metadata key="name" value="{escape(part_name)}"/>\n'
+                    '      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>\n'
+                    f'      <metadata key="extruder" value="{base_ext}"/>\n'
+                    f'      <mesh_stat face_count="{len(f)}" edges_fixed="0" degenerate_facets="0" facets_removed="0" '
+                    'facets_reversed="0" backwards_edges="0"/>\n    </part>\n' + lake_part + '  </object>\n')
+        inst.append('    <model_instance>\n'
+                    f'      <metadata key="object_id" value="{tid}"/>\n      <metadata key="instance_id" value="0"/>\n'
+                    f'      <metadata key="identify_id" value="{1001 + j}"/>\n    </model_instance>\n')
+    title = escape(title)
     model = (f'<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" {NS}>\n'
              f' <metadata name="Application">{bambu_slice_app()}</metadata>\n'
              ' <metadata name="BambuStudio:3mfVersion">1</metadata>\n'
-             f' <metadata name="Title">{plate_name}</metadata>\n <resources>\n'
-             f'  <object id="2" p:UUID="{uuid.uuid4()}" type="model">\n   <components>\n'
-             f'    <component p:path="/3D/Objects/object_1.model" objectid="1" p:UUID="{uuid.uuid4()}" '
-             'transform="1 0 0 0 1 0 0 0 1 0 0 0"/>\n' + lake_comp
-             + '   </components>\n  </object>\n </resources>\n <build>\n'
-             f'  <item objectid="2" p:UUID="{uuid.uuid4()}" '
-             f'transform="1 0 0 0 1 0 0 0 1 {offset[0]:.3f} {offset[1]:.3f} 0" printable="1"/>\n'
-             ' </build>\n</model>\n')
-    rng = ranges(info, meta)
-    base_ext = rng[0][2]
-    settings = ('<?xml version="1.0" encoding="UTF-8"?>\n<config>\n  <object id="2">\n'
-                f'    <metadata key="name" value="{obj_name}"/>\n    <metadata key="extruder" value="{base_ext}"/>\n'
-                '    <part id="1" subtype="normal_part">\n'
-                f'      <metadata key="name" value="{plate_name}"/>\n'
-                '      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>\n'
-                f'      <metadata key="extruder" value="{base_ext}"/>\n'
-                f'      <mesh_stat face_count="{len(f)}" edges_fixed="0" degenerate_facets="0" facets_removed="0" '
-                'facets_reversed="0" backwards_edges="0"/>\n    </part>\n' + lake_part + '  </object>\n'
-                '  <plate>\n    <metadata key="plater_id" value="1"/>\n'
-                f'    <metadata key="plater_name" value="{plate_name}"/>\n'
+             f' <metadata name="Title">{title}</metadata>\n <resources>\n' + "".join(comps)
+             + ' </resources>\n <build>\n' + "".join(items) + ' </build>\n</model>\n')
+    settings = ('<?xml version="1.0" encoding="UTF-8"?>\n<config>\n' + "".join(conf)
+                + '  <plate>\n    <metadata key="plater_id" value="1"/>\n'
+                f'    <metadata key="plater_name" value="{title}"/>\n'
                 '    <metadata key="locked" value="false"/>\n    <metadata key="filament_map_mode" value="Manual"/>\n'
                 f'    <metadata key="filament_maps" value="{" ".join(["1"] * len(FILAMENTS))}"/>\n'
-                '    <model_instance>\n'
-                '      <metadata key="object_id" value="2"/>\n      <metadata key="instance_id" value="0"/>\n'
-                '      <metadata key="identify_id" value="1001"/>\n    </model_instance>\n  </plate>\n</config>\n')
-    rxml = ('<?xml version="1.0" encoding="utf-8"?>\n<objects>\n <object id="1">\n'
-            + "".join(f'  <range min_z="{a:.3f}" max_z="{b:.3f}">\n   <option opt_key="extruder">{ext}</option>\n'
-                      f'   <option opt_key="layer_height">{lh}</option>\n  </range>\n' for a, b, ext, lh in rng)
-            + ' </object>\n</objects>\n')
-    cfg = project_settings(info, meta, tower)
+                + "".join(inst) + '  </plate>\n</config>\n')
+    one = "".join(f'  <range min_z="{a:.3f}" max_z="{b:.3f}">\n   <option opt_key="extruder">{ext}</option>\n'
+                  f'   <option opt_key="layer_height">{lh}</option>\n  </range>\n' for a, b, ext, lh in rng)
+    rxml = ('<?xml version="1.0" encoding="utf-8"?>\n<objects>\n'
+            + "".join(f' <object id="{j + 1}">\n{one} </object>\n' for j in range(n)) + '</objects>\n')
+    cfg = project_settings(tower, layer_fine)
     with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
         z.writestr("[Content_Types].xml", CONTENT_TYPES)
         z.writestr("_rels/.rels", f'<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="{REL}">\n'
                    f' <Relationship Target="/3D/3dmodel.model" Id="rel-1" Type="{MODEL_TYPE}"/>\n</Relationships>\n')
         z.writestr("3D/3dmodel.model", model)
         z.writestr("3D/_rels/3dmodel.model.rels", f'<?xml version="1.0" encoding="UTF-8"?>\n<Relationships '
-                   f'xmlns="{REL}">\n <Relationship Target="/3D/Objects/object_1.model" Id="rel-1" '
-                   f'Type="{MODEL_TYPE}"/>\n</Relationships>\n')
-        z.writestr("3D/Objects/object_1.model", obj)
+                   f'xmlns="{REL}">\n' + "".join(f' <Relationship Target="{fn}" Id="rel-{i + 1}" Type="{MODEL_TYPE}"/>\n'
+                                              for i, fn in enumerate(files)) + '</Relationships>\n')
+        for fn, body in files.items():
+            z.writestr(fn[1:], body)
         z.writestr("Metadata/model_settings.config", settings)
         z.writestr("Metadata/project_settings.config", json.dumps(cfg, indent=4))
         z.writestr("Metadata/layer_config_ranges.xml", rxml)
@@ -389,27 +433,40 @@ def overlay_polylines(k, inside):
     return doc, out, moved, lost
 
 
-def overlay_plate(k, src, dst, proj, name, local_bbox, inside, nozzle_temp):
-    doc, polys, moved, lost = overlay_polylines(k, inside)
-    assert np.allclose(doc["local_bbox"], local_bbox, atol=0.02), (doc["local_bbox"], local_bbox)
-    # the project's build item transform places the mesh (the CLI keeps it); the sliced bbox in plate_1.json
-    # is that of the first layer, which is inset by WELD_CHAMFER along seams (more where a narrow tip is all chamfer): only a cross-check
-    m = item_transforms(proj)[name]
-    bb = object_bboxes(src, 1)[name]
-    ib = np.r_[to_bed([[0, 0]], m)[0], to_bed([[local_bbox[2], local_bbox[3]]], m)[0]]
-    dev = float(np.max(np.abs(np.array(bb) - ib)))
-    inside_bb = bool(bb[0] >= ib[0] - 0.05 and bb[1] >= ib[1] - 0.05 and bb[2] <= ib[2] + 0.05
-                     and bb[3] <= ib[3] + 0.05)
-    assert inside_bb and dev < 5.0, f"P{k:02d}: sliced bbox {bb} vs item {ib}"
-    polylines = [(to_bed(xy, m), None) for xy, _ in polys]
+def overlay_bed(key, src, dst, proj, objs, nozzle_temp):
+    """Black overlay of every plate on the bed in one go (shared passes): each plate's lines rotated like its
+    mesh and placed with its object's build item transform. validate() checks the whole bed."""
+    m_all = item_transforms(proj)
+    bbs = object_bboxes(src, 1)
+    polylines = []
+    extra = {"edge_lines_moved": {}, "edge_lines_lost_mm": 0.0, "placement_dev_mm": 0.0, "polylines": 0}
+    for o in objs:
+        doc, polys, moved, lost = overlay_polylines(o["k"], o["inside"])
+        assert np.allclose(doc["local_bbox"], o["bbox"], atol=0.02), (doc["local_bbox"], o["bbox"])
+        # the project's build item transform places the mesh (the CLI keeps it); the sliced bbox in plate_1.json
+        # is that of the first layer, which is inset by WELD_CHAMFER along seams (more where a narrow tip is all
+        # chamfer): only a cross-check
+        m = m_all[o["key"]]
+        bb = bbs[o["key"]]
+        ib = np.r_[to_bed([[0, 0]], m)[0], to_bed([list(o["dims"])], m)[0]]
+        dev = float(np.max(np.abs(np.array(bb) - ib)))
+        inside_bb = bool(bb[0] >= ib[0] - 0.05 and bb[1] >= ib[1] - 0.05 and bb[2] <= ib[2] + 0.05
+                         and bb[3] <= ib[3] + 0.05)
+        assert inside_bb and dev < 5.0, f"{key} {o['key']}: sliced bbox {bb} vs item {ib}"
+        w, h = o["bbox"][2], o["bbox"][3]
+        polylines += [(to_bed(rot_xy(xy, w, h, o["rot"]), m), None) for xy, _ in polys]
+        for kk, n in moved.items():
+            extra["edge_lines_moved"][kk] = extra["edge_lines_moved"].get(kk, 0) + n
+        extra["edge_lines_lost_mm"] += lost
+        extra["placement_dev_mm"] = max(extra["placement_dev_mm"], dev)
+    extra["polylines"] = len(polylines)
     tool = Toolhead()
     rep = add_overlay(src, dst, 1, polylines, slot=SLOT["black"], width=WIDTH, height=HEIGHT, tool=tool,
                       wedge_fill=WEDGE_FILL, max_flow=MAX_FLOW, raised_fill=RAISED_FILL, z_offset=Z_OFFSET,
                       colour=COLOURS[0], tray_id=FILAMENT_ID, batches="auto", nozzle_temp=nozzle_temp)
     os.makedirs(REN, exist_ok=True)
-    info = validate(dst, 1, png=os.path.join(REN, f"P{k:02d}_validation.png"), tool=tool, report=rep)
-    return rep, info, {"edge_lines_moved": moved, "edge_lines_lost_mm": lost, "placement_dev_mm": dev,
-                       "polylines": len(polylines)}
+    info = validate(dst, 1, png=os.path.join(REN, f"{key}_validation.png"), tool=tool, report=rep)
+    return rep, info, extra
 
 
 # --- sliced file helpers -----------------------------------------------------------------------------------------
@@ -520,50 +577,80 @@ def parse_temps(s, ids):
     return temps
 
 
+def load_beds():
+    with open(BEDS_JSON, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--plates", default="")
+    ap.add_argument("--beds", default="", help="bed numbers, e.g. 1,4 (default: all of beds.json)")
     ap.add_argument("--stage", default="project,slice,overlay,merge")
     ap.add_argument("--force", action="store_true")
-    ap.add_argument("--nozzle-temp", default="", help="overlay nozzle temperature: 210 or 9=210,10=205")
+    ap.add_argument("--nozzle-temp", default="", help="overlay nozzle temperature: 210 or per plate 9=210,10=205")
     a = ap.parse_args()
     stages = set(a.stage.split(","))
     d, meta = load()
     all_ids = sorted(int(k) for k in meta["plates"])
-    ids = [int(x) for x in a.plates.split(",")] if a.plates else all_ids
-    temps = parse_temps(a.nozzle_temp, ids)
-    for p in (PROJ, SLICED, SINGLE, REN):
+    bdoc = load_beds()
+    beds = bdoc["beds"]
+    sel = [int(x) for x in a.beds.split(",")] if a.beds else list(range(1, len(beds) + 1))
+    temps = parse_temps(a.nozzle_temp, all_ids)
+    for p in (PROJ, SLICED, PLATE_FINAL, SINGLE, REN):
         os.makedirs(p, exist_ok=True)
+    for f in glob.glob(os.path.join(SINGLE, "P[0-9][0-9].gcode.3mf")):      # per-plate results of earlier runs
+        dst = os.path.join(PLATE_FINAL, os.path.basename(f))
+        if not os.path.exists(dst):
+            try:
+                os.replace(f, dst)
+            except OSError as e:
+                print(f"could not move {f}: {e}")
     summary_path = os.path.join(WORK, "summary.json")
     summary = json.load(open(summary_path, encoding="utf-8")) if os.path.exists(summary_path) else {}
     with open(TEMPLATE, encoding="utf-8") as fh:
         tcfg = json.load(fh)
     work = tempfile.mkdtemp(prefix="wm_slice_")
-    plans = []
-    for k in ids:
+    layer_fine = meta["layer_ranges"][-2][1]
+    for bi in sel:
+        bed = beds[bi - 1]
         t0 = time.time()
-        key = f"P{k:02d}"
-        info, v, f, bbox, inside = plate_frame(d, meta, k)
-        s = summary.setdefault(key, {"name": info["name"], "set": info["set"]})
-        s["lakes"] = info.get("lakes", [])
+        bname = bed["name"]
+        single = len(bed["plates"]) == 1
+        objs = [plate_obj(d, meta, p["plate"], 0 if single else p["rot"]) for p in bed["plates"]]
+        key = objs[0]["key"] if single else bname      # single-plate beds keep their per-plate files
+        title = f"{bname} " + " + ".join(o["info"]["name"] for o in objs)
+        s = summary.setdefault(key, {})
+        s.update({"name": title, "bed": bname, "plates": [o["k"] for o in objs], "set": objs[0]["info"]["set"],
+                  "lakes": sum((o["info"].get("lakes", []) for o in objs), [])})
         proj = os.path.join(PROJ, f"{key}.3mf")
         sliced = os.path.join(SLICED, f"{key}.gcode.3mf")
-        final = os.path.join(SINGLE, f"{key}.gcode.3mf")
+        final = os.path.join(PLATE_FINAL if single else SINGLE, f"{key}.gcode.3mf")
+        out = os.path.join(SINGLE, f"{bname}.gcode.3mf")
         if "project" in stages and (a.force or not os.path.exists(proj)):
-            fp = footprint_grid(inside, bbox)
-            n_col = sum(c[0] < info["max_z"] - 1e-6 for c in info["colour_ranges"])
-            offset, tower = place(fp, bbox, tcfg, tower=n_col > 1)          # one colour: no tower needed
-            rng = write_project(proj, k, info, meta, v, f, offset, tower, lake_modifier(d, meta, k))
-            plans.append((key, fp, offset, tower))
-            s.update({"offset": offset, "tower": tower, "size": [bbox[2], bbox[3]], "colours": n_col,
-                      "tower_note": "" if tower else "one colour" if n_col < 2 else "no room",
+            need_tower = max(o["n_col"] for o in objs) > 1                   # one colour: no tower needed
+            if single:
+                o = objs[0]
+                fp = footprint_grid(o["inside"], o["bbox"])
+                offset, tower = place(fp, o["bbox"], tcfg, tower=need_tower)
+                offsets = [offset]
+                bed["plates"][0].update({"rot": 0, "x": offset[0], "y": offset[1]})
+                bed["tower"] = tower
+            else:
+                offsets = [(p["x"], p["y"]) for p in bed["plates"]]
+                tower = tuple(bed["tower"]) if need_tower and bed["tower"] else None
+            rng = ranges(objs[0]["info"], meta, max_z=max(o["info"]["max_z"] for o in objs))
+            write_project(proj, title, [(o["key"], o["info"]["name"], o["v"], o["f"], off, o["lake"])
+                                        for o, off in zip(objs, offsets)], rng, tower, layer_fine)
+            s.update({"offsets": offsets, "rots": [o["rot"] for o in objs], "tower": tower,
+                      "colours": max(o["n_col"] for o in objs),
+                      "tower_note": "" if tower else "one colour" if not need_tower else "no room",
                       "ranges": [list(r) for r in rng]})
-            print(f"{key} {info['name']}: {bbox[2]:.1f} x {bbox[3]:.1f} at {offset}, tower {tower}, "
+            print(f"{key} {title}: at {offsets}, rot {[o['rot'] * 90 for o in objs]}, tower {tower}, "
                   f"ranges {[(r[0], r[2], r[3]) for r in rng]}", flush=True)
         if "slice" in stages and (a.force or not os.path.exists(sliced)):
-            out, res = bambu_slice.slice_one(proj, work, [FILAMENT] * len(FILAMENTS), BED_TYPE)
-            bambu_slice.to_sliced_plate(out, sliced, FILAMENT_ID)
-            set_plate_name(sliced, info["name"])
+            res_out, res = bambu_slice.slice_one(proj, work, [FILAMENT] * len(FILAMENTS), BED_TYPE)
+            bambu_slice.to_sliced_plate(res_out, sliced, FILAMENT_ID)
+            set_plate_name(sliced, title)
             fl = res["sliced_plates"][0]["filaments"]
             s["slice"] = {"filaments": {int(x["id"]): [x["main_used_g"], x["total_used_g"]] for x in fl}}
             secs, _ = slice_info(sliced)
@@ -572,7 +659,8 @@ def main():
             print(f"{key}: sliced {secs / 3600:.2f} h, "
                   + ", ".join(f"F{x['id']} {x['main_used_g']:.0f}/{x['total_used_g']:.0f} g" for x in fl), flush=True)
         if "overlay" in stages and (a.force or not os.path.exists(final)):
-            rep, vinfo, extra = overlay_plate(k, sliced, final, proj, key, bbox, inside, temps.get(k))
+            temp = next((temps.get(o["k"]) for o in objs if temps.get(o["k"]) is not None), None)
+            rep, vinfo, extra = overlay_bed(key, sliced, final, proj, objs, temp)
             secs, fil = slice_info(final)
             dens = float(tcfg["filament_density"][0])
             g_e = rep.e_mm * FIL_AREA * dens / 1000
@@ -581,7 +669,7 @@ def main():
                             "dropped": {"collision": rep.dropped_collision, "off_part": rep.dropped_off_part,
                                         "short": rep.dropped_short},
                             "passes": [{kk: p[kk] for kk in ("z", "paths", "mm", "changes")} for p in rep.passes],
-                            "black_g": g_e, "black_flush_g": g_fl, "nozzle_temp": temps.get(k), **extra,
+                            "black_g": g_e, "black_flush_g": g_fl, "nozzle_temp": temp, **extra,
                             "validate": {kk: vv for kk, vv in vinfo.items() if kk not in ("pass_z",)}}
             s["final"] = {"time_s": secs, "slice_info_g": {i: g for i, (_, g) in fil.items()},
                           "toolchanges": vinfo["toolchanges"]}
@@ -590,75 +678,69 @@ def main():
                   f"{vinfo['same_pass_hits']}, passes {vinfo['passes']}, tool changes {vinfo['toolchanges']}, "
                   f"min clear cone {vinfo['min_clear_cone']:.2f} body {vinfo['min_clear_body']:.2f} travel "
                   f"{vinfo['min_clear_travel']:.2f}, {time.time() - t0:.0f} s", flush=True)
+        if single and os.path.exists(final) and (a.force or not os.path.exists(out)
+                                                 or os.path.getmtime(out) < os.path.getmtime(final)):
+            import shutil
+            shutil.copyfile(final, out)
+            set_plate_name(out, title)
         save_summary(summary_path, {key: s})
-    if len(plans) > 1:                           # a one-plate run keeps the full bed plan
-        bedplan(plans)
+        with open(BEDS_JSON + ".tmp", "w", encoding="utf-8") as fh:              # actual single-plate placement
+            json.dump(bdoc, fh, indent=1)
+        os.replace(BEDS_JSON + ".tmp", BEDS_JSON)
     if "merge" in stages:
-        files = [os.path.join(SINGLE, f"P{k:02d}.gcode.3mf") for k in all_ids]
+        files = [os.path.join(SINGLE, f"{b['name']}.gcode.3mf") for b in beds]
         missing = [f for f in files if not os.path.exists(f)]
         if missing:
             print("merge skipped, missing:", ", ".join(os.path.basename(f) for f in missing))
             return
         bambu_slice.merge(files, MERGED)
-        expect = []                         # black + every colour band the plate reaches
-        for k in all_ids:
-            info = plate_frame(d, meta, k)[0]
-            expect.append(sorted({1} | {SLOT[c[2]] for c in info["colour_ranges"] if c[0] < info["max_z"] - 1e-6}))
+        expect = []                         # black + every colour band a plate on the bed reaches
+        for b in beds:
+            ex = {1}
+            for p in b["plates"]:
+                info = meta["plates"][str(p["plate"])]
+                ex |= {SLOT[c[2]] for c in info["colour_ranges"] if c[0] < info["max_z"] - 1e-6}
+            expect.append(sorted(ex))
         chk = check_merged(MERGED, len(files), expect)
-        print(f"{os.path.basename(MERGED)}: {len(files)} plates, {os.path.getsize(MERGED) / 1e6:.0f} MB, "
+        print(f"{os.path.basename(MERGED)}: {len(files)} beds, {os.path.getsize(MERGED) / 1e6:.0f} MB, "
               f"<item {chk['item_tags']}, md5 bad {chk['md5_bad']}, filament mismatch {chk['filament_mismatch']}")
-        summary["_merged"] = chk
         summary = save_summary(summary_path, {"_merged": chk})
-        table(summary, all_ids)
+        table(summary, beds)
 
 
-def bedplan(plans):
-    """Top view of every plate on the bed with its prime tower (renders/druck/bedplan.png)."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    cols = 6
-    rows = int(math.ceil(len(plans) / cols))
-    fig, axs = plt.subplots(rows, cols, figsize=(3 * cols, 3 * rows), dpi=80, squeeze=False)
-    for ax in axs.ravel():
-        ax.axis("off")
-    for ax, (key, fp, (ox, oy), tower) in zip(axs.ravel(), plans):
-        ax.axis("on")
-        ax.imshow(fp, origin="lower", extent=(ox, ox + fp.shape[1], oy, oy + fp.shape[0]), cmap="Greens",
-                  vmin=0, vmax=1.5)
-        ax.add_patch(plt.Rectangle((0, 0), FRONT_LEFT[0], FRONT_LEFT[1], fc="none", ec="r", ls="--"))
-        if tower:
-            ax.add_patch(plt.Rectangle((tower[0] - TOWER_PAD[0], tower[1] - TOWER_PAD[1]), TOWER_W, TOWER_D,
-                                       fc="tab:orange", alpha=0.6))
-        ax.set_xlim(0, BED)
-        ax.set_ylim(0, BED)
-        ax.set_aspect("equal")
-        ax.set_title(key + ("" if tower else " (no tower)"), fontsize=9)
-    fig.tight_layout()
-    fig.savefig(os.path.join(REN, "bedplan.png"))
-    plt.close(fig)
+def bed_key(b):
+    return f"P{b['plates'][0]['plate']:02d}" if len(b["plates"]) == 1 else b["name"]
 
 
-def table(summary, ids):
-    rows, tot = [], np.zeros(7)
-    print("\nplate                         time   part g  total g  changes  lake  black kept/dropped mm  passes  hits"
-          "  high lakes")
-    for k in ids:
-        s = summary[f"P{k:02d}"]
-        sl, ov, fi = s["slice"], s["overlay"], s["final"]
-        part = sum(x[0] for x in sl["filaments"].values()) + ov["black_g"]
-        total = sum(x[1] for x in sl["filaments"].values()) + ov["black_g"] + ov["black_flush_g"]
-        t = fi["time_s"]
-        hits = ov["validate"]["later_moves_hits"]
-        lk = sl.get("lake_changes", 0)
+def bed_row(s):
+    """time s, part g, total g, tool changes, flush / tower waste g, lake changes, black kept / dropped mm, passes, hits."""
+    sl, ov, fi = s["slice"], s["overlay"], s["final"]
+    part = sum(x[0] for x in sl["filaments"].values()) + ov["black_g"]
+    total = sum(x[1] for x in sl["filaments"].values()) + ov["black_g"] + ov["black_flush_g"]
+    return {"time_s": fi["time_s"], "part_g": part, "total_g": total, "waste_g": total - part,
+            "toolchanges": fi["toolchanges"], "lake_changes": sl.get("lake_changes", 0), "kept_mm": ov["kept_mm"],
+            "dropped_mm": ov["dropped_mm"], "passes": ov["validate"]["passes"],
+            "hits": ov["validate"]["later_moves_hits"]}
+
+
+def table(summary, beds):
+    tot = np.zeros(8)
+    print("\nbed  plates                     time   part g  total g  waste g  changes  lake  black kept/dropped mm"
+          "  passes  hits  high lakes")
+    for b in beds:
+        s = summary[bed_key(b)]
+        r = bed_row(s)
+        t = int(r["time_s"])
+        plates = " ".join(f"P{p['plate']:02d}" for p in b["plates"])
         high = ", ".join(f"{x[1] or x[0]} {x[2]:.0f} m" for x in s.get("lakes", []) if x[-1]) or "-"
-        print(f"{s['name'][:28]:28s} {t // 3600:2d}:{t % 3600 // 60:02d}  {part:7.0f}  {total:7.0f}  {fi['toolchanges']:7d}"
-              f"  {lk:4d}  {ov['kept_mm']:8.0f} / {ov['dropped_mm']:6.0f}       {ov['validate']['passes']:3d}  {hits:4d}"
-              f"  {high}" + ("" if s.get("tower") else f"  no tower ({s.get('tower_note', '')})"))
-        tot += [t, part, total, fi["toolchanges"], ov["kept_mm"], ov["dropped_mm"], lk]
-        rows.append(k)
-    print(f"{'total':28s} {int(tot[0]) // 3600:3d}:{int(tot[0]) % 3600 // 60:02d} {tot[1]:7.0f}  {tot[2]:7.0f}  "
-          f"{int(tot[3]):7d}  {int(tot[6]):4d}  {tot[4]:8.0f} / {tot[5]:6.0f}")
+        print(f"{b['name']}  {plates:24s} {t // 3600:3d}:{t % 3600 // 60:02d}  {r['part_g']:7.0f}  {r['total_g']:7.0f}"
+              f"  {r['waste_g']:7.0f}  {r['toolchanges']:7d}  {r['lake_changes']:4d}  {r['kept_mm']:8.0f} / "
+              f"{r['dropped_mm']:6.0f}       {r['passes']:3d}  {r['hits']:4d}  {high}"
+              + ("" if s.get("tower") else f"  no tower ({s.get('tower_note', '')})"))
+        tot += [t, r["part_g"], r["total_g"], r["waste_g"], r["toolchanges"], r["lake_changes"], r["kept_mm"],
+                r["dropped_mm"]]
+    print(f"total {len(beds)} beds {'':18s} {int(tot[0]) // 3600:3d}:{int(tot[0]) % 3600 // 60:02d}  {tot[1]:7.0f}  "
+          f"{tot[2]:7.0f}  {tot[3]:7.0f}  {int(tot[4]):7d}  {int(tot[5]):4d}  {tot[6]:8.0f} / {tot[7]:6.0f}")
 
 
 if __name__ == "__main__":
