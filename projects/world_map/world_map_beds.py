@@ -169,6 +169,25 @@ def _pick(free, rule, contact=None):
     return int(xx[i]), int(yy[i])
 
 
+WZ_HULL_MARGIN = 1.0          # plate convex hull to the wrapping zone (mm)
+
+
+def _hull(fp):
+    """Filled convex hull of a footprint (cells whose square touches the hull of the occupied cells)."""
+    key = ("hull", fp.shape, fp.tobytes())
+    if key not in _DIL_CACHE:
+        from matplotlib.path import Path
+        from scipy.spatial import ConvexHull
+        yy, xx = np.nonzero(fp)
+        corners = np.concatenate([np.column_stack([xx + dx, yy + dy]) for dx in (0, 1) for dy in (0, 1)])
+        hull = corners[ConvexHull(corners).vertices]
+        gy, gx = np.mgrid[0:fp.shape[0], 0:fp.shape[1]]
+        inside = Path(hull).contains_points(np.column_stack([gx.ravel() + 0.5, gy.ravel() + 0.5]),
+                                            radius=1e-6).reshape(fp.shape)
+        _DIL_CACHE[key] = ndimage.binary_dilation(inside | fp, np.ones((3, 3), bool))
+    return _DIL_CACHE[key]
+
+
 class Bed:
     def __init__(self, wz, tower):
         self.wz, self.tower_needed = wz, tower
@@ -176,9 +195,23 @@ class Bed:
         self.block = _base(wz, tower)                 # where a plate may not go
         self.tblock = _tower_block(wz)                # where the tower may not go
         self.items, self.tower = [], None
+        # with the tower the CLI enables wrapping detection and reports "object conflicts" when a plate's convex
+        # hull (not only its outline) reaches into wrapping_exclude_area
+        self.wzmask = None
+        if tower and wz:
+            m = WZ_HULL_MARGIN / STEP
+            self.wzmask = np.zeros((N, N), bool)
+            self.wzmask[max(int((wz[1]) / STEP - m), 0):int(math.ceil(wz[3] / STEP + m)),
+                        max(int(wz[0] / STEP - m), 0):int(math.ceil(wz[2] / STEP + m))] = True
+
+    def free_for(self, fp):
+        free = _free(self.block, fp)
+        if self.wzmask is not None and free.size and free.any():
+            free &= _free(self.wzmask, _hull(fp))
+        return free
 
     def add_plate(self, k, r, fp, rule):
-        free = _free(self.block, fp)
+        free = self.free_for(fp)
         pos = _pick(free, rule) if free.size else None
         if pos is None:
             return False
@@ -238,7 +271,7 @@ def try_bed(keys, shapes, needs_tower, wz, tries=60, seed=0):
             best = None
             for r in cand:
                 fp = shapes[k][r][0]
-                free = _free(bed.block, fp)
+                free = bed.free_for(fp)
                 if not free.size or not free.any():
                     continue
                 pos = _pick(free, rule, _contact(bed.block, fp) if rule == "contact" else None)
@@ -295,6 +328,7 @@ def _copy(bed):
     b = Bed.__new__(Bed)
     b.wz, b.tower_needed, b.tower = bed.wz, bed.tower_needed, bed.tower
     b.occ, b.block, b.tblock = bed.occ.copy(), bed.block.copy(), bed.tblock.copy()
+    b.wzmask = bed.wzmask
     b.items = list(bed.items)
     return b
 
@@ -321,7 +355,7 @@ def try_bed_dfs(keys, shapes, needs_tower, wz, budget=300):
 
     def fits_somewhere(bed, rest):
         for k in rest:
-            if not any(_free(bed.block, shapes[k][r][0]).any() for r in range(4)):
+            if not any(bed.free_for(shapes[k][r][0]).any() for r in range(4)):
                 return False
         return True
 
@@ -335,7 +369,7 @@ def try_bed_dfs(keys, shapes, needs_tower, wz, budget=300):
         kids = []
         for r in range(4):
             fp = shapes[k][r][0]
-            free = _free(bed.block, fp)
+            free = bed.free_for(fp)
             for ox, oy in _corner_picks(free):
                 kids.append((-_contact_at(bed.block, fp, ox, oy) / fp.sum(), r, ox, oy))
         kids.sort()
