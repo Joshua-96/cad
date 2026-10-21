@@ -31,8 +31,11 @@ API
 - Passes: ``batches`` (None = one pass after the print, "auto" = passes during the print, or a list of
   Z), ``batch_margin`` (0.1 mm), ``min_pass`` (a pass with less than 5 mm is not worth two changes; its
   pieces are moved or dropped).
-- Path ends: ``ramp`` / ``ramp_factor`` (first and last 1 mm at 50 % speed), ``retract`` / ``wipe`` /
-  ``wipe_speed`` (0.8 mm retract while wiping 2.5 mm back over the own bead at 30 mm/s), ``z_hop`` (0.4).
+- Flow: ``wedge_fill`` (0.15), ``max_flow`` (2.0), ``fill_window`` (1 mm), see ``_fill_heights``.
+- Order and path ends (see ``_pass_gcode``): ``join_tol`` (join strokes that touch), ``min_fragment``
+  (4 mm), ``short_path`` (10 mm: ramp + wipe above, coast below), ``ramp`` / ``ramp_factor``, ``retract``
+  (1.0 before long travels) / ``retract_short`` (0.4), ``unretract_less`` (0.07), ``wipe`` /
+  ``wipe_speed``, ``coast`` (0.3), ``short_hop`` (3 mm: shorter hops stay low), ``z_hop`` (0.4).
 - Coordinate helpers: ``object_bboxes(gcode_3mf, plate)`` (bed bbox per object from
   ``Metadata/plate_N.json``, present in sliced files), ``item_transforms(project_3mf)`` (build item x
   component transform per object from an unsliced project 3MF), ``placement_from_bbox(local_bbox,

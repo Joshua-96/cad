@@ -117,15 +117,31 @@ draw lines and lettering in black on top of the printed relief, following its su
   `to_bed`. The bed bbox comes from `Metadata/plate_N.json`. `item_transforms(project_3mf)` is a cross-check.
   `write_project` shifts each mesh by its own xy minimum, so local bbox = the mesh bbox before that shift.
 - **Surface:** read from the plate's own G-code (all extrusions rasterised at 0.1 mm with their Z), plus the
-  beads of earlier passes. Nozzle tip = max surface under the tip disk + `height`; on slopes the extrusion
-  grows up to 2x to fill the wedge. Lines are clipped where they would hang in the air: surface drop within
-  the bead > `max_drop` (one layer + 0.15 mm, edges) or more than `max_air` (0.45 mm, i.e. 0.2 mm unfilled)
-  under the bead centre. Crossings in one pass ride on the earlier bead.
-- **Path ends:** slower first / last 1 mm (`ramp`, 50 %), at the end a 0.8 mm retract while wiping 2.5 mm
-  back over the bead (`retract`, `wipe`), then a 0.4 mm z-hop (`z_hop`) before the travel.
-- **Print result (2026-10-20, end-only pass, speed 20, fan 0.3, z_offset 0, slicer temperature):** clean,
-  even 0.45 mm bead, adheres (fingernail test passed). Fixed since then: droop past an edge, curls at path
-  ends. Keep `z_offset=0`; `-0.03` if adhesion ever fails.
+  beads of earlier passes. Nozzle tip = max surface under the tip disk + `height` (the face rides on step
+  corners and on the uphill side of a slope). Lines are clipped where they would hang over an edge: surface
+  drop within the bead > `max_drop` (one layer + 0.15 mm) or more than `max_air` (0.45 mm) under the bead
+  centre. Crossings in one pass ride on the earlier bead.
+- **Flow:** nominal bead (0.45 x 0.25), plus the air under the nozzle filled where it is local (a step the
+  tip is still above, a dip), up to 2x; air that persists over +-1 mm (a slope across the path) only up to
+  +15 % (`wedge_fill`), and none where the tip rides over a stroke beside the path. Whole-wedge filling
+  (up to 2x) made the hill loop of the 2nd test 2x wide and lumpy, but it held best; the straight line
+  crossing the terraces peeled a little. `rep.air` / `validate` report the air left (> 0.1 mm per mm of line).
+- **Order and path ends:** strokes that touch are joined (`join_tol`), the longest path goes first (it
+  carries the prime after the tool change), then nearest neighbour. Pieces cut out of a longer line shorter
+  than 4 mm are dropped (`min_fragment`: a stub prints as a blob and got dragged along the ridge). Paths
+  >= 10 mm: first / last 1 mm at 50 %, wipe 2.5 mm back over the bead while retracting. Shorter ones
+  (lettering): full speed, no extrusion over the last 0.3 mm (`coast`), retract in place. Retract 1.0 mm
+  before travels >= 3 mm (z-hop 0.4, 500 mm/s), 0.4 mm before shorter hops, which only lift as far as the
+  toolhead needs to clear print and beads by 0.05 mm. De-retract 0.07 mm less than retracted.
+- **Lettering:** 0.45 lines need letters spaced wider than the 1 mm tip face (plus bead), otherwise the
+  nozzle rides over the neighbouring stroke. At 2.5 mm cap 18 % of the strokes do, at 3.5 mm < 1 %; dots
+  (< 1 mm) are dropped. The map uses caps 7 down to 2.5 (codes) / 3.0 (names).
+- **Print results:** 2026-10-20, end-only pass, speed 20, fan 0.3, z_offset 0, slicer temperature: clean,
+  even 0.45 mm bead, adheres (fingernail test passed). 2026-10-21, batched passes: black correct (filament
+  1 -> A1), no scuffs; the long line on flat ground excellent; lettering blobby (prime / ramp / wipe on short
+  strokes), strings, hill loop 2x wide (wedge fill), the ridge line faded after crossing a 2.75 mm stub
+  (dragged along as a blob). Fixed in the rules above. Keep `z_offset=0`; `nozzle_temp` (e.g. 210)
+  against strings.
 - **Tool change:** the plate's own `change_filament_gcode` (M620/M620.10 flush/T/M621), rendered from the
   CONFIG_BLOCK with the same variables as Bambu's GCode.cpp. It reproduces real slicer blocks byte for byte
   (checked against 02.04 and 02.08 files). `M73 E`, `M73 P/R`, header, `slice_info` (filament use,
