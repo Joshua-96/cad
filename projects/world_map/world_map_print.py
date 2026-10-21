@@ -317,33 +317,41 @@ def bambu_slice_app():
 
 # --- overlay lines -------------------------------------------------------------------------------------------
 def overlay_polylines(k, inside):
-    """Plate-local polylines; seam / outline lines (centred on the plate edge) moved inward so the bead
-    lies on the plate."""
+    """Plate-local polylines; lines centred on the plate edge (seam / outline, and borders that follow a seam:
+    one side outside the plate over most of their length) are moved inward so the bead lies on the plate."""
     with open(os.path.join(LINES, f"P{k:02d}.json"), encoding="utf-8") as fh:
         doc = json.load(fh)
     off = WIDTH / 2 + SEAM_MARGIN
-    out, moved, lost = [], 0, 0.0
+    out, moved, lost = [], {}, 0.0
     for p in doc["polylines"]:
         xy = np.asarray(p["xy"], float)
         if len(xy) < 2:
             continue
-        if p["kind"] in EDGE_KINDS:
-            ls = LineString(xy)
-            sides = []
-            for side in (1.0, -1.0):                 # shapely: positive distance = left side
-                c = ls.offset_curve(side * 1.0)
-                pts = np.array([c.interpolate(t, normalized=True).coords[0] for t in np.linspace(0, 1, 21)])
-                sides.append(inside(pts).mean())
-            sgn = 1.0 if sides[0] >= sides[1] else -1.0
-            c = ls.offset_curve(sgn * off, join_style="mitre", mitre_limit=2.0)
-            parts = [np.asarray(g.coords) for g in getattr(c, "geoms", [c]) if len(g.coords) >= 2]
-            if not parts:
-                lost += ls.length
-                continue
-            moved += 1
-            out += [(q, p["kind"]) for q in parts]
-        else:
+        if p["kind"] == "text":
             out.append((xy, p["kind"]))
+            continue
+        seg = np.diff(xy, axis=0)
+        ln = np.hypot(*seg.T)
+        ok = ln > 1e-6
+        if not ok.any():
+            continue
+        mid = 0.5 * (xy[1:] + xy[:-1])[ok]
+        nrm = np.column_stack([-seg[ok, 1], seg[ok, 0]]) / ln[ok, None]     # left normal
+        left, right = inside(mid + 1.0 * nrm), inside(mid - 1.0 * nrm)
+        w = ln[ok]
+        edge = float((w * (left != right)).sum() / w.sum())
+        if p["kind"] not in EDGE_KINDS and edge < 0.5:
+            out.append((xy, p["kind"]))
+            continue
+        ls = LineString(xy)
+        sgn = 1.0 if (w * left).sum() >= (w * right).sum() else -1.0       # shapely: + = left
+        c = ls.offset_curve(sgn * off, join_style="mitre", mitre_limit=2.0)
+        parts = [] if c.is_empty else [np.asarray(g.coords) for g in getattr(c, "geoms", [c]) if len(g.coords) >= 2]
+        if not parts:
+            lost += ls.length
+            continue
+        moved[p["kind"]] = moved.get(p["kind"], 0) + 1
+        out += [(q, p["kind"]) for q in parts]
     return doc, out, moved, lost
 
 
