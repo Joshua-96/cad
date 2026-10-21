@@ -14,6 +14,7 @@ Bambu Studio CLI, then the black overlay (filament 1) is added in passes during 
 python overlay_test.py [--no-slice]      (--no-slice: reuse exports/sliced/overlay_test.gcode.3mf)
 """
 import json
+import math
 import os
 import sys
 import uuid
@@ -55,6 +56,9 @@ FILAMENT_ID = "GFA01"
 # lettering (single stroke, 0.45 wide): cap height, text, baseline y. 3.5 = the first test; 2.5 / 3.0 is the
 # smallest the world map uses (country codes / names), 5 for comparison
 TEXTS = ((2.5, "ISL 2.5", 3.0), (3.5, "P2S 0.45", 8.0), (5.0, "Peru 5", 13.5))
+WIDTH = 0.5           # overlay line width (adhesion before thinness; 0.45 printed thin lines that peeled)
+WEDGE_FILL = math.inf  # fill the air under the bead on slopes completely (the firm 2nd-test hill loop)
+MAX_FLOW = 3.0        # up to 3x the nominal bead, so <= 0.1 mm air stays under the centre on the hill
 NOZZLE_TEMP = None     # overlay nozzle temperature: None = the slicer's (220); e.g. 210 against strings
 
 
@@ -222,7 +226,8 @@ def main():
     tool = Toolhead()
     for tag, batches in (("", "auto"), ("_end_only", None)):
         dst = os.path.join(OUT, f"{NAME}{tag}.gcode.3mf")
-        rep = add_overlay(sliced, dst, 1, polylines, slot=OVERLAY, width=0.45, height=0.25, tool=tool,
+        rep = add_overlay(sliced, dst, 1, polylines, slot=OVERLAY, width=WIDTH, height=0.25, tool=tool,
+                          wedge_fill=WEDGE_FILL, max_flow=MAX_FLOW,
                           colour=COLOURS[OVERLAY - 1], tray_id=FILAMENT_ID, batches=batches, nozzle_temp=NOZZLE_TEMP)
         print(f"{os.path.basename(dst)}: {rep.summary()}")
         for p in rep.passes:

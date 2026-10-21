@@ -125,7 +125,8 @@ draw lines and lettering in black on top of the printed relief, following its su
   tip is still above, a dip), up to 2x; air that persists over +-1 mm (a slope across the path) only up to
   +15 % (`wedge_fill`), and none where the tip rides over a stroke beside the path. Whole-wedge filling
   (up to 2x) made the hill loop of the 2nd test 2x wide and lumpy, but it held best; the straight line
-  crossing the terraces peeled a little. `rep.air` / `validate` report the air left (> 0.1 mm per mm of line).
+  crossing the terraces peeled a little. Adhesion before thinness (user, 2026-10-21): the overlay test now uses
+  width 0.5, `wedge_fill=inf` (fill slopes completely), `max_flow=3`; lettering keeps `raised_fill` 0.15. `rep.air` / `validate` report the air left (> 0.1 mm per mm of line).
 - **Order and path ends:** strokes that touch are joined (`join_tol`), the longest path goes first (it
   carries the prime after the tool change), then nearest neighbour. Pieces cut out of a longer line shorter
   than 4 mm are dropped (`min_fragment`: a stub prints as a blob and got dragged along the ridge). Paths

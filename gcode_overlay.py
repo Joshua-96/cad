@@ -31,7 +31,8 @@ API
 - Passes: ``batches`` (None = one pass after the print, "auto" = passes during the print, or a list of
   Z), ``batch_margin`` (0.1 mm), ``min_pass`` (a pass with less than 5 mm is not worth two changes; its
   pieces are moved or dropped).
-- Flow: ``wedge_fill`` (0.15), ``max_flow`` (2.0), ``fill_window`` (1 mm), see ``_fill_heights``.
+- Flow: ``wedge_fill`` (0.15; inf = fill slopes completely), ``raised_fill`` (0.15), ``max_flow`` (2.0),
+  ``fill_window`` (1 mm), see ``_fill_heights``.
 - Order and path ends (see ``_pass_gcode``): ``join_tol`` (join strokes that touch), ``min_fragment``
   (4 mm), ``short_path`` (10 mm: ramp + wipe above, coast below), ``ramp`` / ``ramp_factor``, ``retract``
   (1.0 before long travels) / ``retract_short`` (0.4), ``unretract_less`` (0.07), ``wipe`` /
@@ -765,20 +766,22 @@ def join_polylines(polylines, tol=0.05):
     return [(xy, w) for xy, w in items]
 
 
-def _fill_heights(tip, sup, height, closed, ds, wedge_fill=0.15, max_flow=2.0, window=1.0, raised=None):
+def _fill_heights(tip, sup, height, closed, ds, wedge_fill=0.15, max_flow=2.0, window=1.0, raised=None,
+                  raised_fill=0.15):
     """Bead height to extrude per point (-> E) and the air left under it. ``gap`` = nozzle tip - nominal
     bead - support (printed surface or a bead crossed): where the tip rides on a step corner or the uphill
     side of a slope. The part of the gap that persists over +-``window`` mm (a slope across the path, the
     wedge) is filled only up to ``wedge_fill`` x height; the local rest (a layer step the tip is still
     above, a short dip) is filled completely, up to ``max_flow`` x height in total. Not where the tip is
     ``raised`` to ride over a bead beside the path (strokes closer than the tip face): filling down to the
-    surface there makes the blobs that merge small lettering; those get the wedge share only."""
+    surface there makes the blobs that merge small lettering; those get ``raised_fill`` x height only.
+    ``wedge_fill`` = inf fills the wedge completely (firmest hold, wider line)."""
     gap = np.maximum(tip - height - sup, 0.0)
     k = max(1, int(round(window / ds)))
     env = ndimage.minimum_filter1d(gap, 2 * k + 1, mode="wrap" if closed else "nearest")
     fill = np.minimum(env, wedge_fill * height) + (gap - env)
     if raised is not None:
-        fill = np.where(raised, np.minimum(gap, wedge_fill * height), fill)
+        fill = np.where(raised, np.minimum(gap, raised_fill * height), fill)
     h_eff = np.minimum(height + fill, max_flow * height)
     return h_eff, gap - (h_eff - height)
 
@@ -786,7 +789,7 @@ def _fill_heights(tip, sup, height, closed, ds, wedge_fill=0.15, max_flow=2.0, w
 def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_offset=0.0, min_piece=1.0,
                material_min=0.05, max_air=0.45, max_drop=0.35, batch_margin=0.1, cell=0.1,
                bed=(256.0, 256.0), surface_z=None, min_pass=0.0, layer_tops=None, min_fragment=4.0,
-               wedge_fill=0.15, max_flow=2.0, fill_window=1.0):
+               wedge_fill=0.15, max_flow=2.0, fill_window=1.0, raised_fill=0.15):
     """Resample, lift onto the surface, check collisions, assign every piece to a pass. Returns an
     OverlayReport; ``rep.paths`` = (xyz [x, y, tip z, bead h], width, closed, batch index).
 
@@ -963,7 +966,7 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
             # bead height to extrude: nominal, plus the air under the nozzle at step corners (local, fully)
             # and on slopes across the path (wedge, only a little)
             h_eff, air = _fill_heights(tip, sup, height, closed, ds, wedge_fill, max_flow, fill_window,
-                                       raised=xyz[:, 3] > 0)
+                                       raised=xyz[:, 3] > 0, raised_fill=raised_fill)
             cone, body = chk.clearance(xyz[:, :2], tip)
             rep.min_clear_cone = min(rep.min_clear_cone, float(cone.min()))
             rep.min_clear_body = min(rep.min_clear_body, float(body.min()))
@@ -1530,7 +1533,8 @@ def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=1
                 z_offset=0.0, min_piece=1.0, colour=None, tray_id=None, cell=0.1, max_air=0.45, max_drop=None,
                 batches=None, batch_margin=0.1, min_pass=5.0, retract=1.0, wipe=2.5, wipe_speed=30.0, z_hop=0.4,
                 ramp=1.0, ramp_factor=0.5, retract_short=0.4, unretract_less=0.07, short_path=10.0, coast=0.3,
-                short_hop=3.0, join_tol=0.05, min_fragment=4.0, wedge_fill=0.15, max_flow=2.0, fill_window=1.0):
+                short_hop=3.0, join_tol=0.05, min_fragment=4.0, wedge_fill=0.15, max_flow=2.0, fill_window=1.0,
+                raised_fill=0.15):
     """Add non-planar overlay passes in AMS slot `slot` (1-based) to plate `plate` of a sliced *.gcode.3mf
     and write the result to out_path. ``batches``: None = one pass after the print; "auto" = passes during
     the print at heights chosen so every line fits the toolhead window; or a list of Z (each rounded up to
@@ -1575,7 +1579,7 @@ def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=1
     rep = plan_paths(polylines, seg, tool, width, height, zs, ds, z_offset, min_piece, max_air=max_air,
                      max_drop=max_drop, batch_margin=batch_margin, cell=cell, bed=bed, surface_z=surface_z,
                      min_pass=min_pass, layer_tops=tops, min_fragment=min_fragment, wedge_fill=wedge_fill,
-                     max_flow=max_flow, fill_window=fill_window)
+                     max_flow=max_flow, fill_window=fill_window, raised_fill=raised_fill)
     rep.slot = slot
     if not rep.paths:
         raise ValueError("no overlay path survived the collision check: " + rep.summary())
