@@ -109,9 +109,14 @@ def _base(wz, tower):
     b[:e], b[-e:], b[:, :e], b[:, -e:] = True, True, True, True
     if tower and wz:
         m = int(2 / STEP)
-        b[max(int(wz[1] / STEP) - m, 0):int(math.ceil(wz[3] / STEP)) + m,
-          max(int(wz[0] / STEP) - m, 0):int(math.ceil(wz[2] / STEP)) + m] = True
+        b[max(int(wz[1] / STEP) - m, 0):int(math.ceil(wz[3] / STEP)),
+          int(wz[0] / STEP):int(math.ceil(wz[2] / STEP))] = True
     return b
+
+
+# tower footprint in front of the wrapping zone (mm): the tower grows in depth (+y) with the purge volume and its
+# brim; a footprint ending at the zone's front edge gave the CLI's "object conflicts" (B04), 2 mm beside it in x is fine
+TOWER_WZ_MARGIN = 5.0
 
 
 def _tower_block(wz):
@@ -120,7 +125,9 @@ def _tower_block(wz):
     b[:e], b[-e:], b[:, :e], b[:, -e:] = True, True, True, True
     b[:int(wp.FRONT_LEFT[1] / STEP), :int(wp.FRONT_LEFT[0] / STEP)] = True
     if wz:
-        b[int(wz[1] / STEP):int(math.ceil(wz[3] / STEP)), int(wz[0] / STEP):int(math.ceil(wz[2] / STEP))] = True
+        m = int(math.ceil(TOWER_WZ_MARGIN / STEP))
+        b[max(int(wz[1] / STEP) - m, 0):int(math.ceil(wz[3] / STEP)),
+          int(wz[0] / STEP):int(math.ceil(wz[2] / STEP))] = True
     return b
 
 
