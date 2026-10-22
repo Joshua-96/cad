@@ -595,6 +595,34 @@ QUAD = [(slice(0, -1), slice(0, -1)), (slice(0, -1), slice(1, None)),
         (slice(1, None), slice(0, -1)), (slice(1, None), slice(1, None))]
 
 
+LABEL_PADS = os.path.join(OUT, "druck", "label_pads.json")   # world_map_labels.py --pads
+PAD_TOL = 0.04          # mm: a pad is flat to +-this (half a fine layer) around its level
+PAD_MAX = 0.5           # mm: max height change of a cell
+
+
+def label_pads(z, ok):
+    """Flatten the relief under country names that would not print on the rough surface (world_map_labels.py
+    --pads writes LABEL_PADS: per pad the cells (global raster rows / cols), a weight per cell (1 under the
+    name and its contact zone, fading to 0 outside) and a level). A cell moves towards [level +- PAD_TOL] by
+    weight x the distance, at most PAD_MAX; lakes, rivers and ocean (not ok) stay. Returns z, pad count, max
+    change."""
+    if not os.path.exists(LABEL_PADS):
+        return z, 0, 0.0
+    with open(LABEL_PADS, encoding="utf-8") as fh:
+        pads = json.load(fh)["pads"]
+    z = z.copy()
+    dmax = 0.0
+    for p in pads:
+        r, c, w = np.asarray(p["rows"]), np.asarray(p["cols"]), np.asarray(p["weights"], float)
+        m = ok[r, c]
+        r, c, w = r[m], c[m], w[m]
+        z0 = z[r, c]
+        d = np.clip(np.clip(z0, p["level"] - PAD_TOL, p["level"] + PAD_TOL) - z0, -PAD_MAX, PAD_MAX) * w
+        z[r, c] = z0 + d
+        dmax = max(dmax, float(np.abs(d).max()) if len(d) else 0.0)
+    return z, len(pads), dmax
+
+
 def corner_heights(land, z, low):
     """Corner = mean of the adjacent land cells (ocean: OCEAN_T), but never above an adjacent lowered
     (lake / river / groove) cell."""
@@ -1266,6 +1294,10 @@ def main(argv=None):
         lines.setdefault(int(plate[r, c]), []).extend((s_, STROKE, 6) for s_ in strokes)
     log(f"lines: {sum(len(v) for v in lines.values())} centrelines, max deviation {dev:.2f} mm; "
         f"names {len(placed)}, skipped {len(skipped)}: {', '.join(skipped)}")
+    # label pads (after the names and the steep mask, so world_map's own lines and anchors stay as they were)
+    zcell, n_pad, d_pad = label_pads(zcell, land & ~lake & ~rivers)
+    if n_pad:
+        log(f"label pads: {n_pad} ({LABEL_PADS}), max height change {d_pad:.2f} mm")
     # black: grooves go into the heights, inlays become modifiers
     zmax_black = BLACK_MAX_Z if BLACK_MAX_Z is not None else band_z[0]
     inlay, groove = {}, []

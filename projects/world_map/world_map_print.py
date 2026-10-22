@@ -63,6 +63,7 @@ SINGLE = os.path.join(FERTIG, "einzeln")
 MERGED = os.path.join(FERTIG, "Weltkarte_alle.gcode.3mf")
 PLATE_FINAL = os.path.join(WORK, "final")      # single-plate beds: per-plate result, copied to fertig/einzeln/Bkk
 BEDS_JSON = os.path.join(WORK, "beds.json")    # world_map_beds.py
+LABELS_JSON = os.path.join(WORK, "labels.json")  # world_map_labels.py
 REN = os.path.join(HERE, "renders", "druck")
 TEMPLATE = os.path.join(HERE, "templates", "project_settings.config")
 
@@ -396,13 +397,29 @@ def bambu_slice_app():
 
 
 # --- overlay lines -------------------------------------------------------------------------------------------
+def plate_labels(k, per_name=False):
+    """Country names of plate k from labels.json (world_map_labels.py: placed against the sliced print), as
+    plate-local strokes (per_name: one list of strokes per name); None without labels.json (then the "text"
+    lines of LINES/Pkk.json are used)."""
+    if not os.path.exists(LABELS_JSON):
+        return None
+    with open(LABELS_JSON, encoding="utf-8") as fh:
+        doc = json.load(fh)
+    names = [[np.asarray(s, float) for s in o["local"]] for o in doc["labels"].values() if o["plate"] == k]
+    return names if per_name else [s for n in names for s in n]
+
+
 def overlay_polylines(k, inside):
     """Plate-local polylines; lines centred on the plate edge (seam / outline, and borders that follow a seam:
-    one side outside the plate over most of their length) are moved inward so the bead lies on the plate."""
+    one side outside the plate over most of their length) are moved inward so the bead lies on the plate.
+    Names: labels.json when it exists (plate_labels), else the "text" lines."""
     with open(os.path.join(LINES, f"P{k:02d}.json"), encoding="utf-8") as fh:
         doc = json.load(fh)
     off = WIDTH / 2 + SEAM_MARGIN
     out, moved, lost = [], {}, 0.0
+    labels = plate_labels(k)
+    if labels is not None:
+        out += [(xy, "text") for xy in labels if len(xy) >= 2]
     for p in doc["polylines"]:
         xy = np.asarray(p["xy"], float)
         if len(xy) < 2:
@@ -410,7 +427,8 @@ def overlay_polylines(k, inside):
         if p["kind"] == "lake":                      # no lake outlines (lakes are pits / blue)
             continue
         if p["kind"] == "text":
-            out.append((xy, p["kind"]))
+            if labels is None:
+                out.append((xy, p["kind"]))
             continue
         seg = np.diff(xy, axis=0)
         ln = np.hypot(*seg.T)
@@ -442,7 +460,7 @@ def overlay_bed(key, src, dst, proj, objs, nozzle_temp):
     mesh and placed with its object's build item transform. validate() checks the whole bed."""
     m_all = item_transforms(proj)
     bbs = object_bboxes(src, 1)
-    polylines = []
+    polylines, one_pass = [], []
     extra = {"edge_lines_moved": {}, "edge_lines_lost_mm": 0.0, "placement_dev_mm": 0.0, "polylines": 0}
     for o in objs:
         doc, polys, moved, lost = overlay_polylines(o["k"], o["inside"])
@@ -459,15 +477,21 @@ def overlay_bed(key, src, dst, proj, objs, nozzle_temp):
         assert inside_bb and dev < 5.0, f"{key} {o['key']}: sliced bbox {bb} vs item {ib}"
         w, h = o["bbox"][2], o["bbox"][3]
         polylines += [(to_bed(rot_xy(xy, w, h, o["rot"]), m), None) for xy, _ in polys]
+        # each name in one pass (gcode_overlay one_pass): not cut into height slices that meet in notches
+        for strokes in plate_labels(o["k"], per_name=True) or []:
+            q = np.vstack([to_bed(rot_xy(xy, w, h, o["rot"]), m) for xy in strokes])
+            one_pass.append(tuple(np.r_[q.min(0) - 0.05, q.max(0) + 0.05].tolist()))
         for kk, n in moved.items():
             extra["edge_lines_moved"][kk] = extra["edge_lines_moved"].get(kk, 0) + n
         extra["edge_lines_lost_mm"] += lost
         extra["placement_dev_mm"] = max(extra["placement_dev_mm"], dev)
     extra["polylines"] = len(polylines)
+    extra["one_pass_names"] = len(one_pass)
     tool = Toolhead()
     rep = add_overlay(src, dst, 1, polylines, slot=SLOT["black"], width=WIDTH, height=HEIGHT, tool=tool,
                       wedge_fill=WEDGE_FILL, max_flow=MAX_FLOW, raised_fill=RAISED_FILL, z_offset=Z_OFFSET,
-                      colour=COLOURS[0], tray_id=FILAMENT_ID, batches="auto", nozzle_temp=nozzle_temp)
+                      colour=COLOURS[0], tray_id=FILAMENT_ID, batches="auto", nozzle_temp=nozzle_temp,
+                      one_pass=one_pass or None)
     os.makedirs(REN, exist_ok=True)
     info = validate(dst, 1, png=os.path.join(REN, f"{key}_validation.png"), tool=tool, report=rep)
     return rep, info, extra
@@ -620,7 +644,8 @@ def main():
         t0 = time.time()
         bname = bed["name"]
         single = len(bed["plates"]) == 1
-        objs = [plate_obj(d, meta, p["plate"], 0 if single else p["rot"]) for p in bed["plates"]]
+        # beds.json holds the rotation the bed was built with (single-plate beds: written by the project stage)
+        objs = [plate_obj(d, meta, p["plate"], p.get("rot", 0)) for p in bed["plates"]]
         key = objs[0]["key"] if single else bname      # single-plate beds keep their per-plate files
         title = f"{bname} " + " + ".join(o["info"]["name"] for o in objs)
         s = summary.setdefault(key, {})
@@ -633,7 +658,7 @@ def main():
         if "project" in stages and (a.force or not os.path.exists(proj)):
             need_tower = max(o["n_col"] for o in objs) > 1                   # one colour: no tower needed
             if single:
-                o = objs[0]
+                objs[0] = o = plate_obj(d, meta, objs[0]["k"], 0)     # placed afresh: unrotated first
                 fp = footprint_grid(o["inside"], o["bbox"])
                 offset, tower = place(fp, o["bbox"], tcfg, tower=need_tower)
                 rot = 0
