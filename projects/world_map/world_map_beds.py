@@ -114,9 +114,10 @@ def _base(wz, tower):
     return b
 
 
-# tower footprint in front of the wrapping zone (mm): the tower grows in depth (+y) with the purge volume and its
-# brim; a footprint ending at the zone's front edge gave the CLI's "object conflicts" (B04), 2 mm beside it in x is fine
-TOWER_WZ_MARGIN = 5.0
+# tower in front of the wrapping zone (mm, y only): the CLI reports "object conflicts" for a tower in the zone's x
+# range up to ~60 mm (prime_tower_width) in front of it, although the printed tower is ~26 x 25 mm (B04: towers at
+# y 197.5 and 202.5 failed, also alone with either plate; B03's tower 200 mm in front and towers beside the zone are fine)
+TOWER_WZ_MARGIN = 65.0
 
 
 def _tower_block(wz):
