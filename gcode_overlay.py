@@ -40,6 +40,8 @@ API
 - ``self_stack`` (None = off): True or bed boxes for paths that may come back over their own bead (a
   continuous script word, text_paths.py): they ride on it there like on another path's bead (see
   ``_stack_crossings``). ``validate(..., self_check=True)`` checks those paths against themselves.
+- ``one_pass`` (None = off): bed boxes; the polylines inside one (the strokes of a name) become eligible
+  together once the highest of them is finished, so they print in one pass instead of height slices.
 - Coordinate helpers: ``object_bboxes(gcode_3mf, plate)`` (bed bbox per object from
   ``Metadata/plate_N.json``, present in sliced files), ``item_transforms(project_3mf)`` (build item x
   component transform per object from an unsliced project 3MF), ``placement_from_bbox(local_bbox,
@@ -793,7 +795,7 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
                material_min=0.05, max_air=0.45, max_drop=0.35, batch_margin=0.1, cell=0.1,
                bed=(256.0, 256.0), surface_z=None, min_pass=0.0, layer_tops=None, min_fragment=4.0,
                wedge_fill=0.15, max_flow=2.0, fill_window=1.0, raised_fill=0.15, slope_z_offset=0.0,
-               self_stack=None):
+               self_stack=None, one_pass=None):
     """Resample, lift onto the surface, check collisions, assign every piece to a pass. Returns an
     OverlayReport; ``rep.paths`` = (xyz [x, y, tip z, bead h], width, closed, batch index).
 
@@ -821,7 +823,11 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
     ``self_stack`` (None = off, the default): True, or a bed box (x0, y0, x1, y1) or a list of boxes for
     the polylines lying inside one: a path that comes back over its own bead (loops of a continuous script word, a connector
     beside a stroke) rides on it like on an earlier path's bead (``_stack_crossings``), and that bead
-    counts as support for the air check."""
+    counts as support for the air check.
+    ``one_pass`` (None = off, the default): a bed box (x0, y0, x1, y1) or a list of boxes; the polylines
+    lying inside one box (e.g. the strokes of a name) become eligible together, once the highest bead top
+    among them is finished, so they go into one pass instead of being cut into height slices that meet
+    in notches."""
     def field(zk, beads):
         s = seg if zk is None else seg[seg[:, 4] <= zk + 1e-6]
         h = rasterize_segments(s, cell, bed)
@@ -866,14 +872,27 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
             p["self"] = any(bool(((pts[:, 0] >= x0) & (pts[:, 0] <= x1) & (pts[:, 1] >= y0)
                                   & (pts[:, 1] <= y1)).all()) for x0, y0, x1, y1 in boxes)
         polys.append(p)
+    for p in polys:
+        p["etip"] = p["tip"]                         # bead top that decides when a point is eligible
+    if one_pass is not None:
+        boxes = [one_pass] if np.isscalar(one_pass[0]) else one_pass
+        for x0, y0, x1, y1 in boxes:
+            grp = [p for p in polys if ((p["pts"][:, 0] >= x0) & (p["pts"][:, 0] <= x1) & (p["pts"][:, 1] >= y0)
+                                        & (p["pts"][:, 1] <= y1)).all()]
+            on = [p["tip"][p["on"]] for p in grp if p["on"].any()]
+            if on:
+                top = float(max(t.max() for t in on))
+                for p in grp:
+                    p["etip"] = np.maximum(p["tip"], top)
     if isinstance(batches, str) and batches == "auto":
         xy = np.vstack([p["pts"][p["on"]] for p in polys] or [np.zeros((0, 2))])
         tipf = np.concatenate([p["tip"][p["on"]] for p in polys] or [np.zeros(0)])
+        etipf = np.concatenate([p["etip"][p["on"]] for p in polys] or [np.zeros(0)])
         tops = sorted(set(layer_tops))
         lo, hi, dead = np.full(len(xy), np.nan), np.full(len(xy), np.nan), np.zeros(len(xy), bool)
         for z in tops:
             last = z >= tops[-1] - 1e-9
-            elig = np.ones(len(xy), bool) if last else tipf <= z - batch_margin
+            elig = np.ones(len(xy), bool) if last else etipf <= z - batch_margin
             if not (elig & ~dead).any():
                 continue
             chk = _Checker(field(None if last else z, []), tool, ds, travel=False)
@@ -895,7 +914,7 @@ def plan_paths(polylines, seg, tool, width, height, batches=(None,), ds=0.25, z_
                 continue
             pts = p["pts"]
             tip = np.maximum(p["tip"], chk.contact(pts) + height + z_offset)     # earlier beads raise it
-            elig = np.ones(len(pts), bool) if zk is None else tip <= zk - batch_margin
+            elig = np.ones(len(pts), bool) if zk is None else np.maximum(tip, p["etip"]) <= zk - batch_margin
             cone, body = chk.clearance(pts, tip)
             mid, tip_m = 0.5 * (pts[:-1] + pts[1:]), 0.5 * (tip[:-1] + tip[1:])
             cone_m, body_m = chk.clearance(mid, tip_m)
@@ -1425,7 +1444,8 @@ def _pass_gcode(cfg, st, k, zk, final, paths, chk, slot, tc_count, layer_num, he
         short = length < short_path
         c = min(coast, 0.25 * length) if short else 0.0
         marks = [length - c] if short else [ramp, length - ramp]
-        marks = [m for m in marks if 1e-3 < m < length - 1e-3]
+        # a mark on (within 1e-3 of) a vertex would give a zero-length "E0.00000" segment that splits the run
+        marks = [m for m in marks if 1e-3 < m < length - 1e-3 and np.abs(s0 - m).min() > 1e-3]
         s1 = np.unique(np.r_[s0, marks])
         xyz = np.column_stack([np.interp(s1, s0, xyz[:, j]) for j in range(xyz.shape[1])])
         seg3 = np.linalg.norm(np.diff(xyz[:, :3], axis=0), axis=1)
@@ -1645,7 +1665,7 @@ def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=1
                 short_hop=3.0, join_tol=0.05, min_fragment=4.0, wedge_fill=0.15, max_flow=2.0, fill_window=1.0,
                 raised_fill=0.15, retract_hop=1.0, wipe_short=1.0, ramp_start=False, unretract_less_tc=0.4,
                 travel_margin=0.2, travel_accel=10000, slope_speed=15.0, slope_flow=1.2, slope_z_offset=-0.03,
-                self_stack=None):
+                self_stack=None, one_pass=None):
     """Add non-planar overlay passes in AMS slot `slot` (1-based) to plate `plate` of a sliced *.gcode.3mf
     and write the result to out_path. ``batches``: None = one pass after the print; "auto" = passes during
     the print at heights chosen so every line fits the toolhead window; or a list of Z (each rounded up to
@@ -1691,7 +1711,7 @@ def add_overlay(gcode_3mf_in, out_path, plate, polylines, surface_z=None, slot=1
                      max_drop=max_drop, batch_margin=batch_margin, cell=cell, bed=bed, surface_z=surface_z,
                      min_pass=min_pass, layer_tops=tops, min_fragment=min_fragment, wedge_fill=wedge_fill,
                      max_flow=max_flow, fill_window=fill_window, raised_fill=raised_fill,
-                     slope_z_offset=slope_z_offset, self_stack=self_stack)
+                     slope_z_offset=slope_z_offset, self_stack=self_stack, one_pass=one_pass)
     rep.slot = slot
     if not rep.paths:
         raise ValueError("no overlay path survived the collision check: " + rep.summary())
