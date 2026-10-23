@@ -101,7 +101,7 @@ LAKE_MIN_AREA_PLAN = 3.0   # mm^2: lakes the partition keeps its seams out of (u
 RIVER_DEPTH = 0.5       # groove depth
 RIVER_MAX_RANK = 4      # Natural Earth scalerank <= this
 INLAY_DEPTH = 0.6       # black inlay: top 0.6 mm, but not below Z_SPLIT (ocean: 0.4 mm)
-STROKE = 0.45           # lettering: single-stroke font, one extrusion line wide
+STROKE = 0.5            # lettering: single-stroke font, one extrusion line wide (inlay: >= 0.45-0.5 for a 0.4 nozzle)
 BLACK_MODE = "inlay"    # "inlay" | "groove" | "hybrid" | "overlay" (see module docstring)
 GROOVE_W = 0.5          # engraved line width (2 cells)
 GROOVE_DEPTH = 0.4
@@ -120,6 +120,9 @@ STEEP_COST = 0.5        # mm of extra distance per % steep cells under a label
 # from the seam (world_map_link.py)
 POCKET_Z, PIN_Z = 1.1, 2.3              # bottom of link pocket, pin hole
 WELD_CHAMFER = 1.0      # mm, 45 deg V groove under every seam (both plates) for welding; 0: off
+WELD_FOOT = round(FIRST_LAYER + COARSE_LAYER, 3)   # 0.48: the chamfer starts this high; below it a foot slab
+#   (own volume, full footprint) keeps narrow tips on the bed. Between foot and chamfer a channel stays open
+#   to the seam side; joined plates: the two feet close the V from below (melt / trim them to weld)
 WELD_GAP = 1.0          # mm: the groove stops this far from a link pocket
 INSERT_D = 6.2          # M5 heat-set insert (4 mm long, outer ~7 mm): hole diameter
 INSERT_DEPTH = 4.5      # blind hole from the flat underside (insert + 0.5 mm for the screw tip)
@@ -650,18 +653,61 @@ _ACCENT = {"Ä": ("A", "uml"), "Ö": ("O", "uml"), "Ü": ("U", "uml"), "Å": ("A
            "É": ("E", "acute"), "Í": ("I", "acute"), "Ã": ("A", "tilde"), "Ç": ("C", "cedilla")}
 
 
-def _line_strokes(text):
-    """Polylines of one text line in Hershey units (x right, y up, baseline 0) and its advance width."""
-    x, out = 0.0, []
+LETTER_GAP = 0.45       # mm: min clear gap between neighbouring letters / an accent and its letter (inlay: the
+#   colour between two black strokes must stay one printable line, else the letters merge into a blob)
+
+
+def _line_glyphs(text):
+    """Per character of one text line: (letter strokes, accent strokes) in Hershey units (x from the glyph
+    origin, y up from the baseline) and its advance width."""
+    out = []
     for ch in text:
         base, mark = _ACCENT.get(ch, (ch, None))
         g = next(iter(_FONT.glyphs_for_text(base)))
-        ox = x - g.left_offset
-        out += [[(ox + px, 9.0 - py) for px, py in st] for st in g.strokes]
-        if mark:
-            out += [[(ox + px, py) for px, py in st] for st in _MARKS[mark]]
-        x += g.char_width
-    return out, x
+        ox = -g.left_offset
+        st = [[(ox + px, 9.0 - py) for px, py in s_] for s_ in g.strokes]
+        mk = [[(ox + px, py) for px, py in s_] for s_ in _MARKS[mark]] if mark else []
+        out.append((st, mk, g.char_width))
+    return out
+
+
+def _line_strokes(text, k=None):
+    """Polylines of one text line (x right, y up, baseline 0) and its advance width; Hershey units, or mm
+    for a scale k (mm per unit, CONDENSE applied): then letters are spaced and accents lifted so that the
+    STROKE-wide lettering keeps LETTER_GAP between them."""
+    x, out, prev = 0.0, [], []
+    sx = 1.0 if k is None else k * CONDENSE
+    sy = 1.0 if k is None else k
+    for st, mk, adv in _line_glyphs(text):
+        def place(strokes, dx, dy=0.0):
+            return [[((x + dx + px) * sx if k is None else x * sx + dx + px * sx, py * sy + dy) for px, py in s_]
+                    for s_ in strokes]
+        if k is None:
+            out += place(st, 0.0) + place(mk, 0.0)
+            x += adv
+            continue
+        dx = 0.0
+        body = place(st, dx)
+        if prev and body:
+            for _ in range(20):                  # push the letter right until it clears its left neighbours
+                gap = MultiLineString(prev).distance(MultiLineString([s_ for s_ in body if len(s_) > 1])) - STROKE
+                if gap >= LETTER_GAP - 1e-3:
+                    break
+                dx += LETTER_GAP - gap + 0.01
+                body = place(st, dx)
+        dy = 0.0
+        acc = place(mk, dx)
+        if acc and body:
+            for _ in range(20):                  # lift the accent until it clears the letter
+                gap = MultiLineString(body).distance(MultiLineString(acc)) - STROKE
+                if gap >= LETTER_GAP - 1e-3:
+                    break
+                dy += LETTER_GAP - gap + 0.01
+                acc = place(mk, dx, dy)
+        out += body + acc
+        prev = [s_ for s_ in body + acc if len(s_) > 1][-6:] or prev
+        x += adv + dx / sx
+    return out, x * sx
 
 
 def text_shape(text, cap):
@@ -671,9 +717,8 @@ def text_shape(text, cap):
     k = cap / _CAP
     strokes = []
     for i, t in enumerate(text.split("\n")):
-        st, w = _line_strokes(t)
-        strokes += [[((px - w / 2) * k * CONDENSE, py * k - i * 1.75 * cap) for px, py in s_]
-                    for s_ in st if len(s_) > 1]
+        st, w = _line_strokes(t, k)
+        strokes += [[(px - w / 2, py - i * 1.75 * cap) for px, py in s_] for s_ in st if len(s_) > 1]
     geom = MultiLineString(strokes).buffer(STROKE / 2, quad_segs=3)
     minx, miny, maxx, maxy = geom.bounds
     img = Image.new("1", (int(np.ceil((maxx - minx) / CELL)) + 1, int(np.ceil((maxy - miny) / CELL)) + 1), 0)
@@ -747,42 +792,91 @@ def place_names(country, feats, free, free_code, steep):
     return text, shapes, placed, skipped
 
 
+INLAY_LABELS = os.path.join(OUT, "druck", "labels_inlay.json")   # world_map_labels.py --inlay
+
+
+def inlay_labels(country, plate, feats):
+    """The names of world_map_labels.py --inlay (rotations, two lines, codes; searched against the same free
+    masks) in place_names' format: text raster, [((r, c), polygon, strokes)], placed, skipped."""
+    with open(INLAY_LABELS, encoding="utf-8") as fh:
+        doc = json.load(fh)
+    text = np.zeros(country.shape, bool)
+    shapes, placed = [], []
+    for cid, o in doc["labels"].items():
+        strokes = [np.asarray(s_, float) for s_ in o["strokes"]]
+        geom = MultiLineString(strokes).buffer(STROKE / 2, quad_segs=3)
+        img = Image.new("1", (NC, NR), 0)
+        d = ImageDraw.Draw(img)
+        for poly in getattr(geom, "geoms", [geom]):
+            for j, ring in enumerate([poly.exterior, *poly.interiors]):
+                c, r = to_px(*np.asarray(ring.coords).T)
+                d.polygon(list(zip(c.tolist(), r.tolist())), fill=0 if j else 1, outline=1)
+        m = np.array(img, bool)
+        text |= m
+        rr, cc = np.nonzero(m & (plate == o["plate"]))
+        i = np.argmin(np.hypot(rr - rr.mean(), cc - cc.mean()))
+        shapes.append(((int(rr[i]), int(cc[i])), geom, strokes))
+        placed.append((o["text"], o["cap"]))
+    named = {int(c) for c in doc["labels"]}
+    skipped = [(feats[c - 1]["properties"].get("NAME_DE") or feats[c - 1]["properties"]["NAME"]).upper()
+               for c in np.unique(country[country > 0]) if int(c) not in named]
+    return text, shapes, placed, skipped
+
+
+def _prism_one(poly, ztop, depth, floor):
+    """One polygon's closed prism: (verts, faces, decal verts, decal faces) with local indices."""
+    if not np.isscalar(ztop):
+        poly = shapely.segmentize(poly, 0.3)
+    tri = shapely.get_coordinates(shapely.get_parts(shapely.constrained_delaunay_triangles(poly)))
+    pts, inv = np.unique(np.round(tri.reshape(-1, 4, 2)[:, :3].reshape(-1, 2), 6), axis=0, return_inverse=True)
+    t = inv.ravel().reshape(-1, 3)
+    t = t[(t[:, 0] != t[:, 1]) & (t[:, 1] != t[:, 2]) & (t[:, 0] != t[:, 2])]
+    a, b, c = pts[t[:, 0]], pts[t[:, 1]], pts[t[:, 2]]
+    cw = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0]) < 0
+    t[cw] = t[cw][:, ::-1]
+    m = len(pts)
+    if np.isscalar(ztop):
+        zs = np.full(m, float(ztop))
+    else:
+        zs = ndimage.map_coordinates(ztop, [(Y0 - pts[:, 1]) / CELL, (pts[:, 0] - X0) / CELL], order=1)
+    v = np.vstack([np.column_stack([pts, zs + 1.0]), np.column_stack([pts, np.maximum(zs - depth, floor)])])
+    # walls along the outline of the triangulation itself (edges without a reverse twin)
+    e = np.vstack([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]]).astype(np.int64)
+    k = e[:, 0] * m + e[:, 1]
+    p, q = e[~np.isin(k, e[:, 1] * m + e[:, 0])].T
+    f = np.vstack([t, t[:, ::-1] + m, np.column_stack([p + m, q + m, q]), np.column_stack([p + m, q, p])])
+    return v, f, np.column_stack([pts, zs + 0.03]), t
+
+
 def prism_mesh(geoms, ztop, depth, floor=0.0):
     """Closed prisms over the union of `geoms` (modifier): from `depth` below the surface (but not below
     `floor`) to 1 mm above. ztop: corner height raster (outlines densified so the bottom follows the
     relief) or a constant.
-    Returns (verts, faces) and the covered surface lifted 0.03 mm as black preview decal."""
+    Returns (verts, faces) and the covered surface lifted 0.03 mm as black preview decal.
+    A polygon whose triangulation is not closed (near-coincident vertices, e.g. where letter strokes and lines
+    meet) is snapped to a 1 um, then 10 um grid, then shrunk by 10 um, before giving up."""
     vs, fs, dv, df, n, nd = [], [], [], [], 0, 0
     # shrinking by 0.1 um splits rings that touch in one point (walls there would not be manifold)
     g = shapely.union_all(geoms).buffer(-1e-4, join_style="mitre", mitre_limit=2.0)
-    for poly in shapely.get_parts(g):
-        if shapely.get_type_id(poly) != 3:          # polygons only
+    todo = [(poly, 0) for poly in shapely.get_parts(g)]
+    while todo:
+        poly, tries = todo.pop()
+        if shapely.get_type_id(poly) != 3 or poly.is_empty:          # polygons only
             continue
-        if not np.isscalar(ztop):
-            poly = shapely.segmentize(poly, 0.3)
-        tri = shapely.get_coordinates(shapely.get_parts(shapely.constrained_delaunay_triangles(poly)))
-        pts, inv = np.unique(np.round(tri.reshape(-1, 4, 2)[:, :3].reshape(-1, 2), 6), axis=0, return_inverse=True)
-        t = inv.ravel().reshape(-1, 3)
-        t = t[(t[:, 0] != t[:, 1]) & (t[:, 1] != t[:, 2]) & (t[:, 0] != t[:, 2])]
-        a, b, c = pts[t[:, 0]], pts[t[:, 1]], pts[t[:, 2]]
-        cw = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0]) < 0
-        t[cw] = t[cw][:, ::-1]
-        m = len(pts)
-        if np.isscalar(ztop):
-            zs = np.full(m, float(ztop))
-        else:
-            zs = ndimage.map_coordinates(ztop, [(Y0 - pts[:, 1]) / CELL, (pts[:, 0] - X0) / CELL], order=1)
-        vs.append(np.vstack([np.column_stack([pts, zs + 1.0]), np.column_stack([pts, np.maximum(zs - depth, floor)])]))
-        # walls along the outline of the triangulation itself (edges without a reverse twin)
-        e = np.vstack([t[:, [0, 1]], t[:, [1, 2]], t[:, [2, 0]]]).astype(np.int64)
-        k = e[:, 0] * m + e[:, 1]
-        p, q = e[~np.isin(k, e[:, 1] * m + e[:, 0])].T
-        f = [t, t[:, ::-1] + m, np.column_stack([p + m, q + m, q]), np.column_stack([p + m, q, p])]
-        fs.append(np.vstack(f) + n)
-        n += 2 * m
-        dv.append(np.column_stack([pts, zs + 0.03]))
-        df.append(t + nd)
-        nd += m
+        v, f, pv, pf = _prism_one(poly, ztop, depth, floor)
+        if not check_watertight(f):
+            fix = [lambda q: shapely.set_precision(q, 1e-3), lambda q: shapely.set_precision(q, 1e-2),
+                   lambda q: q.buffer(-0.01, join_style="mitre", mitre_limit=2.0)]
+            if tries >= len(fix):
+                raise AssertionError(f"inlay prism not watertight: {poly.wkt[:300]}")
+            todo += [(q, tries + 1) for q in shapely.get_parts(fix[tries](poly))]
+            continue
+        vs.append(v)
+        fs.append(f + n)
+        n += len(v)
+        dv.append(pv)
+        df.append(pf + nd)
+        nd += len(pv)
     if not vs:
         return None, None
     return ((np.vstack(vs).astype(np.float32), np.vstack(fs).astype(np.int32)),
@@ -1053,14 +1147,16 @@ def plate_slice(plate, k, pad=1):
     return tuple(slice(max(s.start - pad, 0), s.stop + pad) for s in sl)
 
 
-def build_plate(plate, k, zc, level, level_z, paint, black):
-    """Watertight mesh of plate k (+ black inlay modifier and preview decal for the polygons `black`).
+def build_plate(plate, k, zc, level, level_z, paint, black, weld=None):
+    """Watertight mesh of plate k (+ black inlay modifier and preview decal for the polygons `black`, + the
+    weld foot slab "tv"/"tf" under the raised chamfer cells of `weld`).
     paint: material per cell (0 land, 1 ocean, 2 lake, 3 shore = ocean, own decimation patch)."""
     sl = plate_slice(plate, k)
     region = plate[sl] == k
     lz = np.asarray(level_z, np.float64)
     zb = fix_saddles(lz[np.where(region, level[sl], 0)], region,       # saddles seen from this plate alone
-                     region & (lz[level[sl]] <= WELD_CHAMFER + 1e-4))
+                     region & (lz[level[sl]] <= WELD_FOOT + WELD_CHAMFER + 1e-4)
+                     & ((weld[sl] if weld is not None else False) | (lz[level[sl]] == 0)))
     lev = np.clip(np.searchsorted(np.round(lz, 4), np.round(zb, 4)), 0, len(lz) - 1)
     v, f, (tr, tc) = region_mesh(region, zc, np.where(region, lev, 0), sl[0].start, sl[1].start, level_z)
     assert check_watertight(f), f"plate {k} raw mesh not watertight ({_open_edges(v, f)})"
@@ -1068,6 +1164,15 @@ def build_plate(plate, k, zc, level, level_z, paint, black):
     flags[flags == 3] = 1                         # shore cells are ocean again in the output
     assert check_watertight(f), f"plate {k} not watertight after decimation ({_open_edges(v, f)})"
     obj = {"v": v, "f": f, "flags": flags}
+    if weld is not None and WELD_FOOT > 0:
+        raised = region & weld[sl] & (zb > 1e-4)
+        if raised.any():                          # foot slab: raised chamfer cells + one cell into the solid
+            fm = region & ndimage.binary_dilation(raised, np.ones((3, 3), bool))
+            tv, tf, (fr, _) = region_mesh(fm, WELD_FOOT, np.zeros(fm.shape, np.int8), sl[0].start, sl[1].start)
+            assert check_watertight(tf), f"plate {k} weld foot not watertight ({_open_edges(tv, tf)})"
+            tv, tf, _ = simplify(tv, tf, np.zeros(len(fr), np.int8), FLAT_ERR, FLAT_ERR)
+            assert check_watertight(tf), f"plate {k} weld foot not watertight after decimation"
+            obj["tv"], obj["tf"] = tv, tf
     if black is not None and not black.is_empty:
         (obj["iv"], obj["if"]), (obj["dv"], obj["df"]) = prism_mesh([black], zc, INLAY_DEPTH, Z_SPLIT)
         assert check_watertight(obj["if"]), f"plate {k} line modifier not watertight"
@@ -1136,7 +1241,7 @@ def fix_saddles(zb, inside, free, rounds=50):
         dn = np.isfinite(new)
         zb[dn] = np.minimum(zb[dn], new[dn])
         up = np.isfinite(rais) & ~dn
-        zb[up] = np.maximum(zb[up], np.minimum(rais[up], WELD_CHAMFER))
+        zb[up] = np.maximum(zb[up], np.minimum(rais[up], WELD_FOOT + WELD_CHAMFER))
     return zb.astype(np.float32)
 
 
@@ -1151,7 +1256,7 @@ def bottom_levels(plate, link_level, anchors):
         d = ndimage.distance_transform_cdt(~seam, metric="chessboard")
         weld = (d < n) & (plate > 0) & ~ndimage.binary_dilation(
             link_level > 0, iterations=int(round(WELD_GAP / CELL)) + 1)
-        zb[weld] = WELD_CHAMFER * (1 - d[weld] / n)
+        zb[weld] = WELD_FOOT + WELD_CHAMFER * (1 - d[weld] / n)
     zb[link_level == 1] = POCKET_Z
     zb[link_level == 2] = PIN_Z
     rr = INSERT_D / 2 / CELL
@@ -1162,7 +1267,7 @@ def bottom_levels(plate, link_level, anchors):
             gr, gc = np.mgrid[r0:r0 + int(2 * rr) + 3, c0:c0 + int(2 * rr) + 3]
             m = np.hypot(gr + 0.5 - r, gc + 0.5 - c) <= rr
             zb[gr[m], gc[m]] = INSERT_DEPTH
-    zb = fix_saddles(zb, plate > 0, zb <= WELD_CHAMFER + 1e-4)
+    zb = fix_saddles(zb, plate > 0, (zb <= WELD_FOOT + WELD_CHAMFER + 1e-4) & (weld | (zb == 0)))
     level_z = sorted({round(float(z), 4) for z in np.unique(zb)})
     level = np.searchsorted(np.array(level_z, np.float32), np.round(zb, 4)).astype(np.int8)
     return level, level_z, weld
@@ -1290,12 +1395,16 @@ def main(argv=None):
     free_code = land & ~ndimage.binary_dilation(borders | lake, iterations=GAP_CELLS)
     steep = (ndimage.maximum_filter(zcell, STEEP_WIN) - ndimage.minimum_filter(zcell, STEEP_WIN)) > STEEP
     text, shapes, placed, skipped = place_names(country, feats, free, free_code, steep)
+    if mode == "inlay" and os.path.exists(INLAY_LABELS):
+        text, shapes, placed, skipped = inlay_labels(country, plate, feats)
     for (r, c), _, strokes in shapes:
         lines.setdefault(int(plate[r, c]), []).extend((s_, STROKE, 6) for s_ in strokes)
     log(f"lines: {sum(len(v) for v in lines.values())} centrelines, max deviation {dev:.2f} mm; "
         f"names {len(placed)}, skipped {len(skipped)}: {', '.join(skipped)}")
     # label pads (after the names and the steep mask, so world_map's own lines and anchors stay as they were)
-    zcell, n_pad, d_pad = label_pads(zcell, land & ~lake & ~rivers)
+    n_pad = 0
+    if mode == "overlay":                        # the inlay follows the relief: no pads needed
+        zcell, n_pad, d_pad = label_pads(zcell, land & ~lake & ~rivers)
     if n_pad:
         log(f"label pads: {n_pad} ({LABEL_PADS}), max height change {d_pad:.2f} mm")
     # black: grooves go into the heights, inlays become modifiers
@@ -1343,7 +1452,7 @@ def main(argv=None):
         if only and k not in only:
             continue
         black = buffer_lines(inlay[k]) if inlay.get(k) else None
-        objs[k] = build_plate(plate, k, zc, level, level_z, paint, black)
+        objs[k] = build_plate(plate, k, zc, level, level_z, paint, black, weld)
         mod = f", modifier {len(objs[k]['if'])}" if "if" in objs[k] else ""
         if not white[k]:                         # high lakes: blue modifier (same slot as the ocean)
             bl = lake_modifier(plate, k, lakes, high_ids, lake_levels)
@@ -1474,12 +1583,12 @@ def write_outputs(tag, mode, ids, plate, tile, text, lake, rivers, lines, links,
             arrays[f"P{k}_lstart"] = np.cumsum([0] + [len(it[0]) for it in items]).astype(np.int64)
             arrays[f"P{k}_lw"] = np.array([it[1] for it in items], np.float32)
             arrays[f"P{k}_lkind"] = np.array([it[2] for it in items], np.int8)
-        for key in ("v", "f", "flags", "iv", "if", "dv", "df", "bv", "bf"):
+        for key in ("v", "f", "flags", "iv", "if", "dv", "df", "bv", "bf", "tv", "tf"):
             if k in objs and key in objs[k]:
                 arrays[f"P{k}_{key}"] = objs[k][key]
     meta = {"black_mode": mode, "peak_mode": PEAK_MODE, "band_elev_m": BAND_ELEV, "band_z": band_z,
             "ocean_t": OCEAN_T, "base": BASE, "z_split": Z_SPLIT, "layer_ranges": LAYER_RANGES,
-            "inlay_depth": INLAY_DEPTH, "groove": [GROOVE_W, GROOVE_DEPTH], "weld_chamfer": WELD_CHAMFER,
+            "inlay_depth": INLAY_DEPTH, "groove": [GROOVE_W, GROOVE_DEPTH], "weld_chamfer": WELD_CHAMFER, "weld_foot": WELD_FOOT,
             "lake": {"high_m": LAKE_HIGH, "recess": LAKE_RECESS, "blue_depth": LAKE_BLUE, "min_area": LAKE_MIN_AREA,
                      "plate_lakes": "[id, name, shore m, shore z, floor z, mm^2, high] (lake_id raster)"},
             "level_z": level_z, "insert": {"d": INSERT_D, "depth": INSERT_DEPTH, "od": INSERT_OD},

@@ -636,6 +636,111 @@ def renders(cs, labels, meas, frames, a3s, prefix):
         log("zoom", p)
 
 
+# --- inlay (world_map.py BLACK_MODE "inlay"): no toolhead, the names only need free land -----------------------------
+INLAY_JSON = os.path.join(wp.WORK, "labels_inlay.json")   # read by world_map.py in inlay mode
+INLAY_STEEP_COST = W.STEEP_COST   # mm of distance per % steep cells under the label (flatter ground preferred)
+
+
+def search_inlay(c, inp):
+    """Best inlay label of country c: the configuration with the best score (largest cap, little rotation, one
+    line, name before code) whose box lies on the country's land clear of borders and lakes (a river may pass
+    between the letters), EDGE_MM inside one plate, and whose strokes (+ STROKE / 2 + one cell) keep world_map's
+    gap to borders, coast, lakes and rivers; the position nearest the label point (+ a steepness cost)."""
+    cid = c["cid"]
+    cm_all = inp["country"] == cid
+    sl_c = ndimage.find_objects(cm_all.astype(np.int8))[0]
+    pad = 4
+    r0, c0 = max(sl_c[0].start - pad, 0), max(sl_c[1].start - pad, 0)
+    r1, c1 = sl_c[0].stop + pad, sl_c[1].stop + pad
+    win = (slice(r0, r1), slice(c0, c1))
+    cm = cm_all[win]
+    plates = [int(k) for k in np.unique(inp["plate"][win][cm]) if k > 0]
+    lpc, lpr = W.to_px(*c["label_xy"])
+    steep = inp["steep"][win].astype(np.float32)
+    pl = {}
+    for k in plates:
+        base = cm & (inp["plate"][win] == k) & inp["edge_ok"][win]
+        pl[k] = {"code": base & inp["free_code"][win], "name": base & inp["free"][win]}
+    for text, cap, rot in configs(c):
+        st, rect, strk, (gminx, gmaxy) = glyph(text, cap, rot)
+        h, w = rect.shape
+        best = None
+        for k, P in pl.items():
+            fm, sm = P["code"], P["code"] if is_code(text) else P["name"]
+            if fm.sum() < rect.sum() or h > fm.shape[0] or w > fm.shape[1]:
+                continue
+            bad = fftconvolve((~fm).astype(np.float32), rect[::-1, ::-1].astype(np.float32), mode="valid")
+            bad += fftconvolve((~sm).astype(np.float32), strk[::-1, ::-1].astype(np.float32), mode="valid")
+            rs, cs = np.nonzero(bad < 0.5)
+            if not len(rs):
+                continue
+            stp = fftconvolve(steep, rect[::-1, ::-1].astype(np.float32), mode="valid")[rs, cs] / rect.sum()
+            dist = np.hypot(r0 + rs + h / 2 - lpr, c0 + cs + w / 2 - lpc) * W.CELL
+            cost = dist + INLAY_STEEP_COST * stp * 100
+            j = int(np.argmin(cost))
+            if best is None or cost[j] < best[0]:
+                best = (float(cost[j]), k, rs[j], cs[j], float(dist[j]), float(stp[j]))
+        if best is not None:
+            _, k, rr, cc, dist, stp = best
+            gx = round(float(W.X0 + (c0 + cc) * W.CELL - gminx), 3)
+            gy = round(float(W.Y0 - (r0 + rr) * W.CELL - gmaxy), 3)
+            return {"text": text.replace("\n", " "), "lines": text, "cap": cap, "rot": rot, "plate": k,
+                    "dist_mm": round(dist, 1), "steep_pct": round(100 * stp), "source": "inlay",
+                    "strokes": [s + [gx, gy] for s in st]}
+    return None
+
+
+def blob_check(o):
+    """Stroke width and gaps of a placed name (the lettering's own spacing keeps LETTER_GAP between letters and
+    accents): the background inside the label box narrower than one line (LETTER_GAP), i.e. what prints black
+    as well; left are letter-internal acute angles (A / V / W / K apexes), in % of the stroke area."""
+    g = MultiLineString([np.asarray(s) for s in o["strokes"]]).buffer(W.STROKE / 2, quad_segs=3)
+    bb = sh_box(*g.bounds)
+    bg = bb.difference(g)
+    r = W.LETTER_GAP / 2 * 0.98
+    narrow = bg.area - bg.buffer(-r).buffer(r).area
+    return {"stroke_mm": W.STROKE, "narrow_bg_mm2": round(narrow, 2), "ink_mm2": round(g.area, 1),
+            "narrow_pct_of_ink": round(100 * narrow / max(g.area, 1e-9), 1)}
+
+
+def place_inlay():
+    inp, feats = inputs()
+    cs = countries(inp, feats)
+    old = {}
+    if os.path.exists(LABELS_JSON):                   # the overlay names, for the table
+        with open(LABELS_JSON, encoding="utf-8") as fh:
+            old = {int(k): v for k, v in json.load(fh)["labels"].items()}
+    labels, rows = {}, []
+    for cid, c in sorted(cs.items(), key=lambda kv: -kv[1]["area"]):
+        o = search_inlay(c, inp)
+        if o is not None:
+            o["check"] = blob_check(o)
+            labels[cid] = o
+        prev = old.get(cid) or {}
+        rows.append({"cid": cid, "a3": c["a3"], "name": c["name"], "area_mm2": round(c["area"]),
+                     "text": o["text"] if o else "", "cap": o["cap"] if o else None, "rot": o["rot"] if o else None,
+                     "plate": o["plate"] if o else None, "overlay_text": prev.get("text", ""),
+                     "overlay_cap": prev.get("cap"), "narrow_pct": o["check"]["narrow_pct_of_ink"] if o else None})
+    with open(INLAY_JSON, "w", encoding="utf-8") as fh:
+        json.dump({"stroke": W.STROKE, "letter_gap": W.LETTER_GAP, "labels": jsonable(labels), "rows": rows}, fh,
+                  ensure_ascii=False)
+    log(f"{'A3':4} {'country':24} {'mm2':>6} {'inlay label':26} {'cap':>4} {'rot':>4} {'plate':>5} "
+        f"{'overlay label':22} {'cap':>4} narrow%")
+    for r in rows:
+        if r["area_mm2"] < MIN_AREA and not r["text"]:
+            continue
+        log(f"{r['a3']:4} {r['name'][:24]:24} {r['area_mm2']:6d} {(r['text'] or '-')[:26]:26} "
+            f"{'' if r['cap'] is None else r['cap']:>4} {'' if r['rot'] is None else r['rot']:>4} "
+            f"{'' if r['plate'] is None else 'P%02d' % r['plate']:>5} {(r['overlay_text'] or '-')[:22]:22} "
+            f"{'' if r['overlay_cap'] is None else r['overlay_cap']:>4} "
+            f"{'' if r['narrow_pct'] is None else r['narrow_pct']}")
+    big = [r for r in rows if r["area_mm2"] >= MIN_AREA]
+    log(f"inlay labels: {len(labels)} of {len(rows)} countries; >= {MIN_AREA:.0f} mm^2 ({len(big)}): "
+        f"{sum(1 for r in big if r['text'] and not is_code(r['text']))} names, "
+        f"{sum(1 for r in big if r['text'] and is_code(r['text']))} codes, "
+        f"{sum(1 for r in big if not r['text'])} without; -> {INLAY_JSON}")
+
+
 # --- steps --------------------------------------------------------------------------------------------------------
 def diagnose(zoom):
     inp, feats = inputs()
@@ -971,9 +1076,12 @@ def main():
     ap.add_argument("--iterate", default="", help="beds to dry-run in the first round (comma list, e.g. B03,B04)")
     ap.add_argument("--rounds", type=int, default=6)
     ap.add_argument("--pads", action="store_true")
+    ap.add_argument("--inlay", action="store_true", help="names for BLACK_MODE inlay -> labels_inlay.json")
     ap.add_argument("--zoom", default="ESP,GBR,CHN,DEU,FRA,ITA,JPN,TUR,IND,EGY,ARG,MEX,USA,RUS,BRA,AUS")
     a = ap.parse_args()
     zoom = [s for s in a.zoom.split(",") if s]
+    if a.inlay:
+        place_inlay()
     if a.diagnose:
         diagnose(zoom)
     if a.pads:
