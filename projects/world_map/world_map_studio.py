@@ -9,7 +9,8 @@ Per map plate one object with its volumes:
   "Schwarz Inlay"   modifier, black (filament 1): borders, seams, outline, graticule, names, from the top surface
                     down INLAY_DEPTH (not below Z_SPLIT)
 Colour bands and layer heights as height ranges of the object (layer_config_ranges; the same global heights for
-every plate of a colour set): blue up to OCEAN_T, green lowland, brown, white above BAND_ELEV[1] (white set);
+every plate of a colour set): black base up to ~5 mm (BLACK_BASE: hidden, saves blue), blue up to OCEAN_T, green
+lowland, brown, white above BAND_ELEV[1] (white set);
 0.2 first layer, 0.28 up to Z_SPLIT, 0.08 above, 0.12 above Z_MID. The black modifier overrides the band colour.
 Filaments (AMS order): 1 black, 2 brown, 3 green, 4 blue, 5 white, all Bambu PLA Matte.
 
@@ -434,8 +435,43 @@ def bed_layout(d, meta, bed, wz):
                                                                      "tower_box": tower_size, "room": room}
 
 
+BLACK_BASE = 5.0            # hidden base below this height in black (filament 1) instead of the band colour
+BLACK_COVER = 0.8           # at least this much band colour between the black base and any visible top surface
+
+
+def visible_min_z(o):
+    """Lowest upward-facing surface of the plate ("Platte"; the weld foot's top sits under the back chamfer)."""
+    if "vis_min_z" not in o:
+        v, f = o["parts"][0][2]
+        t = v[f]
+        n = np.cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+        a = np.linalg.norm(n, axis=1)
+        up = (n[:, 2] > 0.3 * a) & (t[:, :, 2].mean(1) > 0.01)
+        o["vis_min_z"] = float(t[up][:, :, 2].min())
+    return o["vis_min_z"]
+
+
+def black_top(meta, objs):
+    """Top of the black base: the highest coarse layer boundary (first layer + n x coarse height, below Z_SPLIT)
+    at or below BLACK_BASE and at least BLACK_COVER under the lowest visible top surface of the bed's plates."""
+    (_, h0), (z1, hc) = meta["layer_ranges"][:2]
+    lim = min(BLACK_BASE, min(visible_min_z(o) for o in objs) - BLACK_COVER, meta["z_split"])
+    return round(h0 + math.floor((lim - h0) / hc + 1e-6) * hc, 3)
+
+
 def ranges(meta, objs):
-    return wp.ranges(objs[0]["info"], meta, max_z=max(o["info"]["max_z"] for o in objs))
+    """wp.ranges with the black base: 0 .. black_top on filament 1, the colour bands above it."""
+    rng = wp.ranges(objs[0]["info"], meta, max_z=max(o["info"]["max_z"] for o in objs))
+    zb = black_top(meta, objs)
+    out = []
+    for a, b, ext, lh in rng:
+        if b <= zb + 1e-6:
+            out.append((a, b, wp.SLOT["black"], lh))
+        elif a < zb - 1e-6:
+            out += [(a, zb, wp.SLOT["black"], lh), (zb, b, ext, lh)]
+        else:
+            out.append((a, b, ext, lh))
+    return out
 
 
 FLUSH_FROM_BLACK = 180      # mm^3 black -> navy / green / brown (0.65 x wp.FLUSH: a faint tint in hidden infill)
