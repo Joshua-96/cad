@@ -80,7 +80,7 @@ cap_len = 24
 
 # Schalter (Inline-Wippschalter, liegend)
 sw_l, sw_w, sw_h = 64.0, 15.5, 13.0   # Körper (rechts gerundet, links flach)
-cone_l, cone_w0, cone_w1 = 21.0, 19.0, 6.0   # Knickschutz-Kegel links: Länge, Breite am Körper, an der Spitze
+cone_l, cone_w0, cone_w1 = 21.0, 14.0, 6.0   # Knickschutz-Kegel links: Länge, Breite am Körper, an der Spitze
 sw_clear = 0.3
 sw_top_r = 3.0           # angenommene Rundung der oberen Längskanten (für Dummy/Rastnase)
 hold_wall = 1.6
