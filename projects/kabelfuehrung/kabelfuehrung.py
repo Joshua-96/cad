@@ -15,6 +15,8 @@ import os
 from build123d import (
     Axis,
     Box,
+    Circle,
+    Ellipse,
     BuildLine,
     BuildSketch,
     Compound,
@@ -34,6 +36,7 @@ from build123d import (
     fillet,
     make_face,
     offset,
+    loft,
     revolve,
 )
 from cadview import show
@@ -76,7 +79,8 @@ corner_stub = 10         # gerade Stücke an der Ecke (für die Steckverbindung)
 cap_len = 24
 
 # Schalter (Inline-Wippschalter, liegend)
-sw_l, sw_w, sw_h = 60.0, 15.5, 13.0
+sw_l, sw_w, sw_h = 64.0, 15.5, 13.0   # Körper (rechts gerundet, links flach)
+cone_l, cone_w0, cone_w1 = 21.0, 19.0, 6.0   # Knickschutz-Kegel links: Länge, Breite am Körper, an der Spitze
 sw_clear = 0.3
 sw_top_r = 3.0           # angenommene Rundung der oberen Längskanten (für Dummy/Rastnase)
 hold_wall = 1.6
@@ -241,19 +245,32 @@ def cap_lid():
 
 
 # --- Schalterhalter --------------------------------------------------------
-pk_l, pk_w = sw_l + 2 * sw_clear, sw_w + 2 * sw_clear
-out_l, out_w = pk_l + 2 * hold_wall, pk_w + 2 * hold_wall
+# Lage im Halter: Knickschutz-Kegel links (-X, Lauf "unten links"), Kabel tritt rechts (+X) direkt aus dem Körper.
+cone_x0 = -(sw_l + cone_l) / 2                  # Kegelspitze (links)
+body_x0 = cone_x0 + cone_l                      # flaches Körperende links = Kegelbasis
+sw_x1 = (sw_l + cone_l) / 2                     # rechte Körperspitze (gerundet)
 lip_z = floor_t + sw_h - lip_below_top          # Unterkante Rastnase
 hold_top = lip_z + 0.6                          # Oberkante Wand
-x_end = out_l / 2 + hold_end                    # Stirnseite Endblock
-tip_bot = floor_t + sw_h / 2 - cable_d / 2 - 0.2  # Schlitzboden an der Schalterspitze
-bore_x = out_l / 2 + bore_d / 2 + 1.0
+tip_x = sw_x1 + sw_clear                        # Taschenende je Seite (symmetrisch)
+x_end = tip_x + hold_wall + hold_end            # Stirnseite Endblock
+tip_bot = floor_t + sw_h / 2 - cable_d / 2 - 0.2  # Schlitzboden an den Kabelaustritten
+bore_x = tip_x + hold_wall + bore_d / 2 + 1.0
 
 
-def stadium(length, width, height, z0=0):
+def switch_plan(clear):
+    """Draufsicht Schalter (Körper mit flachem linken Ende + Kegel links), um clear vergrößert."""
+    r = sw_w / 2 + clear
+    xr = sw_x1 - sw_w / 2                       # Mittelpunkt der rechten Rundung
     with BuildSketch() as s:
-        SlotCenterToCenter(length - width, width)
-    return Pos(0, 0, z0) * extrude(s.sketch, height)
+        with Locations(((body_x0 - clear + xr) / 2, 0)):
+            Rectangle(xr - body_x0 + clear, 2 * r)
+        with Locations((xr, 0)):
+            Circle(r)
+        with BuildLine():
+            Polyline((body_x0 + clear, cone_w0 / 2 + clear), (cone_x0 - clear, cone_w1 / 2 + clear),
+                     (cone_x0 - clear, -cone_w1 / 2 - clear), (body_x0 + clear, -cone_w0 / 2 - clear), close=True)
+        make_face()
+    return s.sketch
 
 
 def xz_poly(pts, half_w):
@@ -265,32 +282,34 @@ def xz_poly(pts, half_w):
 
 
 def switch_holder():
-    h = stadium(out_l, out_w, hold_top)
+    h = extrude(offset(switch_plan(sw_clear), hold_wall), hold_top)
     h += Pos(0, 0, hold_top / 2) * Box(2 * x_end, hold_end_w, hold_top)
     # Seitenansicht: Endblöcke fallen zur Kanalhöhe ab
-    side = [(-x_end, 0), (x_end, 0), (x_end, lid_top), (out_l / 2, hold_top), (-out_l / 2, hold_top),
-            (-x_end, lid_top)]
+    hi = tip_x + hold_wall
+    side = [(-x_end, 0), (x_end, 0), (x_end, lid_top), (hi, hold_top), (-hi, hold_top), (-x_end, lid_top)]
     h &= xz_poly(side, 20)
     try:
         h = fillet(h.edges().filter_by(Axis.Z).filter_by_position(Axis.X, x_end - 0.1, x_end + 0.1)
                    + h.edges().filter_by(Axis.Z).filter_by_position(Axis.X, -x_end - 0.1, -x_end + 0.1), 2.0)
     except Exception as e:  # noqa: BLE001
         print("fillet Endblock übersprungen:", e)
-    h -= stadium(pk_l, pk_w, 30, floor_t)
-    # Rastnasen an den geraden Längsseiten
-    lip_len = 0.8 * (pk_l - pk_w)
+    h -= Pos(0, 0, floor_t) * extrude(switch_plan(sw_clear), 30)
+    # Rastnasen an den geraden Längsseiten des Körpers
+    straight0, straight1 = body_x0, sw_x1 - sw_w / 2
+    lip_len = 0.8 * (straight1 - straight0)
+    lip_xc = (straight0 + straight1) / 2
     for sgn in (1, -1):
-        y0 = pk_w / 2
+        y0 = sw_w / 2 + sw_clear
         pts = [(sgn * y0, lip_z), (sgn * (y0 - lip_in), lip_z), (sgn * (y0 - lip_in), lip_z + 0.15),
                (sgn * y0, hold_top)]
         with BuildSketch(Plane.YZ) as s:
             with BuildLine():
                 Polyline(*pts, close=True)
             make_face()
-        h += Pos(-lip_len / 2, 0, 0) * extrude(s.sketch, lip_len)
-    # Kabel-Rampen (von oben offen) Kanalboden -> Schaltermitte
+        h += Pos(lip_xc - lip_len / 2, 0, 0) * extrude(s.sketch, lip_len)
+    # Kabel-Rampen (von oben offen) Kanalboden -> Kabelaustritt (links Kegelspitze, rechts Körperspitze)
     for sgn in (1, -1):
-        pts = [(sgn * (x_end + 1), floor_t), (sgn * (pk_l / 2 - 1), tip_bot), (sgn * (pk_l / 2 - 1), 40),
+        pts = [(sgn * (x_end + 1), floor_t), (sgn * (tip_x - 1), tip_bot), (sgn * (tip_x - 1), 40),
                (sgn * (x_end + 1), 40)]
         h -= xz_poly(pts, slot_w / 2)
     # -X: Buchse für die Zungen des Kanals davor
@@ -307,8 +326,22 @@ def switch_holder():
 
 
 def switch_dummy():
-    d = stadium(sw_l, sw_w, sw_h, floor_t)
-    return fillet(d.edges().group_by(Axis.Z)[-1], sw_top_r)
+    """Körper 64x15.5x13 (oben R3 gerundet) + Knickschutz-Kegel links (Breite 19 -> 6, Höhe 13 -> 6)."""
+    body = Pos(0, 0, floor_t) * extrude(switch_plan(0) - Pos(body_x0 - cone_l / 2, 0) * Rectangle(cone_l + 0.01, 30),
+                                        sw_h)
+    try:
+        body = fillet(body.edges().group_by(Axis.Z)[-1], sw_top_r)
+    except Exception as e:  # noqa: BLE001
+        print("fillet Dummy übersprungen:", e)
+    zc = floor_t + sw_h / 2
+    with BuildSketch(Plane.YZ.offset(body_x0)) as s0:
+        with Locations((0, zc)):
+            Ellipse(cone_w0 / 2, sw_h / 2)
+    with BuildSketch(Plane.YZ.offset(cone_x0)) as s1:
+        with Locations((0, zc)):
+            Circle(cone_w1 / 2)
+    cone = loft([s0.sketch, s1.sketch])
+    return body + cone
 
 
 # --- Stückliste -------------------------------------------------------------
@@ -348,7 +381,6 @@ def checks(straight_b, straight_l, cb, cl, hold):
     say("Kabel Ø4 im geraden Kanal", v < 1e-3, f"Überschneidung {v:.4f} mm³")
     with BuildSketch(Plane.YZ) as s:
         with Locations((0, zc)):
-            from build123d import Circle
             Circle(cable_d / 2)
     arc_cable = revolve(s.sketch, corner_axis(), 90)
     v = vol(arc_cable, cb) + vol(arc_cable, cl)
@@ -366,8 +398,8 @@ def checks(straight_b, straight_l, cb, cl, hold):
     say("Schraubenkopf Ø8 bündig", v < 0.05 and sink >= 0, f"Kopf {sink:.2f} mm unter Bodenoberfläche, Überschneidung {v:.3f} mm³")
     sw = switch_dummy()
     v = vol(sw, hold)
-    say("Schalter 60x15.5x13 passt in Halter", v < 1e-3, f"Überschneidung {v:.4f} mm³, Spiel {sw_clear} je Seite")
-    cover = sw_w / 2 - (pk_w / 2 - lip_in)
+    say(f"Schalter {sw_l:g}x{sw_w}x{sw_h:g} + Kegel {cone_l:g} ({cone_w0:g}->{cone_w1:g}) passt in Halter", v < 1e-3, f"Überschneidung {v:.4f} mm³, Spiel {sw_clear} je Seite")
+    cover = sw_w / 2 - (sw_w / 2 + sw_clear - lip_in)
     say("Rastnasen halten Schalter", cover > 0, f"Nase überdeckt Schalterkante um {cover:.2f} mm, {lip_below_top} mm unter Oberseite")
     # Kabel-Rampe im Halter: Kabelunterkante muss über Schlitzboden liegen
     z_out, z_tip = floor_t, floor_t + sw_h / 2 - cable_d / 2
@@ -444,6 +476,10 @@ if __name__ == "__main__":
         print(f"Platte {i + 1}: {len(plate)} Teile -> {path}")
         show(*[sh for _, sh in plate], name=f"platte{i + 1}", names=[n for n, _ in plate], quiet=True)
 
+    m = Mesher()                                  # Halter allein (zum Nachdrucken)
+    m.add_shape(to_bed(hold), part_number="schalterhalter")
+    m.write(f"{EXPORTS}/{NAME}_schalterhalter.3mf")
+
     # Einzelansichten
     for key in ("ecke_unterteil", "schalterhalter", "endkappe_zunge_unterteil"):
         show(parts[key], name=key, quiet=True)
@@ -460,6 +496,8 @@ if __name__ == "__main__":
     show(*bases, *lids, sw, name="baugruppe", names=["Ecke L", "Gerade L", "Schalterhalter", "Gerade R", "Ecke R",
                                                       "Deckel Ecke L", "Deckel L", "Deckel R", "Deckel Ecke R", "Schalter"],
          colors=["#e8e8e8"] * 5 + ["#f4f4f4"] * 4 + ["#2b2b2b"], quiet=True)
+    show(hold, sw, name="schalterhalter_mit_schalter", names=["Schalterhalter", "Schalter"],
+         colors=["#e8e8e8", "#2b2b2b"], quiet=True)
     show(*bases, sw, name="baugruppe_offen", names=["Ecke L", "Gerade L", "Schalterhalter", "Gerade R", "Ecke R", "Schalter"],
          colors=["#e8e8e8"] * 5 + ["#2b2b2b"], quiet=True)
     print("\nalle Prüfungen OK" if all_ok else "\nPRÜFUNG FEHLGESCHLAGEN")
