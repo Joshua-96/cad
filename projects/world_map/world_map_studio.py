@@ -590,8 +590,12 @@ def write(path, title, beds_objs, meta):
                               '      <metadata key="instance_id" value="0"/>\n'
                               f'      <metadata key="identify_id" value="{1001 + j}"/>\n    </model_instance>\n')
         if o["ears"]:
-            ears_txt.append(f"object_id={j + 1}|" + "".join(
-                f"{x - ctr[0]:.6f} {y - ctr[1]:.6f} {-ctr[2]:.6f} {r:.6f} 0 " for x, y, r in o["ears"]))
+            # Exactly Bambu's own format: "x y z r volume_idx" joined by single spaces, NO trailing space. The
+            # importer splits on " " (token_compress_off) and reads 5 tokens per step while i < size: a trailing
+            # space adds an empty token, the last step then reads 4 strings past the vector's end -> random
+            # access violation on opening (B02, B03, B05 crashed Bambu Studio 02.08.02.61 in ucrtbase atof).
+            ears_txt.append(f"object_id={j + 1}|" + " ".join(
+                f"{x - ctr[0]:.6f} {y - ctr[1]:.6f} {-ctr[2]:.6f} {r:.6f} 0" for x, y, r in o["ears"]))
         rng_xml.append(f' <object id="{j + 1}">\n' + "".join(
             f'  <range min_z="{a:.3f}" max_z="{b:.3f}">\n   <option opt_key="extruder">{ext}</option>\n'
             f'   <option opt_key="layer_height">{lh}</option>\n  </range>\n' for a, b, ext, lh in rng) + ' </object>\n')
