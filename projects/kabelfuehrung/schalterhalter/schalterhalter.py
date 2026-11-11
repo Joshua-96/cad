@@ -1,10 +1,8 @@
-"""Geschlossener Kabelkanal für das Ø4-Kabel an der Weltkarten-Platte, mit Ecken, Endkappen und Schalterhalter.
+"""Schalterhalter für den Inline-Wippschalter (64 x 15.5 x 13 + Knickschutz-Kegel 21 mm, 14 -> 6) im Ø4-Kabelkanal.
 
-Profil: Unterteil (U mit Boden 2.4) + aufgeklipster, oben gerundeter Deckel (14.4 x 8.0 außen).
-Die Senkkopfschrauben (Ø4) sitzen versenkt im Kanalboden unter dem Kabel.
-Steckverbindung: jedes Teil hat vorne (Fluss-Richtung, +X) zwei Zungen, hinten (-X) die passenden
-Schlitze im Boden. Fluss: oben links -> links runter -> Ecke -> unten (Schalter in der Mitte) -> Ecke -> rechts hoch.
-Beide Ecken sind dasselbe Teil (in Fluss-Richtung jeweils eine Linkskurve).
+Halter mit Tasche + Rastnasen für den Schalter, Kabel-Rampen zu beiden Enden, Schrauben (Ø4 versenkt) in den
+Endblöcken. Die Enden (Schlitze -X, Zungen +X) passen zum ERSTEN, kleinen Kanalprofil (Unterteil 11.2 breit, Deckel
+14.4 x 8.0), das hier noch als Referenz für die Anschluss-Prüfung steht - NICHT zum ovalen Kanal (../kanal/).
 
 Koordinaten: Unterteil liegt auf Z=0 (Platte = Druckbett), Kanal entlang +X, Kabelmitte bei Y=0.
 All dimensions in mm.
@@ -44,9 +42,7 @@ from cadview import show
 from preview import report
 
 NAME = os.path.splitext(os.path.basename(__file__))[0]
-EXPORTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exports")
-os.makedirs(EXPORTS, exist_ok=True)
-
+EXPORTS = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "exports", "schalterhalter")
 # --- Parameters ---------------------------------------------------------
 cable_d = 4.0
 floor_t = 2.4            # Kanalboden (Senkung 2.1 tief + 0.3 Rest)
@@ -73,10 +69,6 @@ tongue_y = (3.2, 4.2)    # Zunge seitlich (Y-Bereich, beidseitig)
 tongue_h = 5.4
 sock_clear = 0.2         # Spiel Zunge <-> Schlitz
 
-straight_max = 240       # Bett 256: 240 + 8 Zunge
-corner_r = 20            # Kanalmitte-Radius der Ecke (Kabel innen R18)
-corner_stub = 10         # gerade Stücke an der Ecke (für die Steckverbindung)
-cap_len = 24
 
 # Schalter (Inline-Wippschalter, liegend)
 sw_l, sw_w, sw_h = 64.0, 15.5, 13.0   # Körper (rechts gerundet, links flach)
@@ -91,10 +83,6 @@ hold_end_w = 2 * lid_hw  # Endblock so breit wie der Deckel
 slot_w = 4.6             # Kabelschlitz von oben
 bore_d = 8.8             # Schraubenzugang im Endblock
 
-# Strecke (grob aus dem Foto - nachmessen und hier eintragen!)
-run_left = 250
-run_bottom = 600
-run_right = 300
 
 
 # --- Profile ------------------------------------------------------------
@@ -185,63 +173,6 @@ def lid_straight(length):
     return extrude(lid_profile(), length)
 
 
-
-
-def lid_outer():
-    """Außenkontur Deckel als Fläche (für Deckel-Stirnwand)."""
-    h = lid_top - lid_gap
-    with BuildSketch(Plane.YZ) as s:
-        with Locations((0, lid_gap + h / 2)):
-            Rectangle(2 * lid_hw, h)
-        fillet(s.vertices().sort_by(Axis.Y)[-2:], lid_r)
-    return s.sketch
-
-
-# --- Ecke -----------------------------------------------------------------
-def corner_axis():
-    return Axis((0, corner_r, 0), (0, 0, 1))
-
-
-def corner_base():
-    """Stummel (Schlitze) -> 90° Linkskurve um (0, R) -> Stummel (Zungen). Start bei x=-stub in +X."""
-    c = Pos(-corner_stub, 0, 0) * base_straight(corner_stub, socket=True, tongue=False, holes=False)
-    c += revolve(base_profile(), corner_axis(), 90)
-    c += Pos(corner_r, corner_r, 0) * Rot(0, 0, 90) * base_straight(corner_stub, socket=False, tongue=True,
-                                                                     holes=False)
-    a = math.radians(45)
-    c -= csk_tool(corner_r * math.sin(a), corner_r - corner_r * math.cos(a))
-    return c
-
-
-def corner_lid():
-    c = Pos(-corner_stub, 0, 0) * lid_straight(corner_stub)
-    c += revolve(lid_profile(), corner_axis(), 90)
-    c += Pos(corner_r, corner_r, 0) * Rot(0, 0, 90) * lid_straight(corner_stub)
-    return c
-
-
-# --- Endkappe ---------------------------------------------------------------
-cap_end_t = 1.2
-
-
-def cap_base(tongue):
-    """Kurzes Endstück; Kabel tritt am Ende (+X) aus. tongue=True: Zungen nach -X, sonst Schlitze."""
-    ln = cap_len - cap_end_t - 0.2
-    b = extrude(base_profile(), ln)
-    b -= csk_tool(ln - 9, 0)
-    if tongue:
-        b += tongues(0)
-    else:
-        b -= socket_cut(0)
-    return b
-
-
-def cap_lid():
-    lid = lid_straight(cap_len)
-    end = Pos(cap_len - cap_end_t, 0, 0) * extrude(lid_outer(), cap_end_t)
-    notch_h = floor_t + cable_d + 0.2
-    end -= Pos(cap_len - cap_end_t / 2, 0, notch_h / 2) * Box(cap_end_t + 1, slot_w, notch_h)
-    return lid + end
 
 
 # --- Schalterhalter --------------------------------------------------------
@@ -344,68 +275,10 @@ def switch_dummy():
     return body + cone
 
 
-# --- Stückliste -------------------------------------------------------------
-def split(length):
-    n = max(1, math.ceil(length / straight_max - 1e-9))
-    return [round(length / n, 1)] * n
-
-
-corner_len = corner_r + corner_stub                  # je Lauf belegte Länge bis zum Eckpunkt
-runs = {
-    "links": split(run_left - corner_len - cap_len),
-    "unten links": split((run_bottom - 2 * corner_len - 2 * x_end) / 2),
-    "unten rechts": split((run_bottom - 2 * corner_len - 2 * x_end) / 2),
-    "rechts": split(run_right - corner_len - cap_len),
-}
-
-
 # --- Prüfungen (gemessen) ---------------------------------------------------
 def vol(a, b):
     r = a & b
     return 0.0 if r is None else r.volume
-
-
-def checks(straight_b, straight_l, cb, cl, hold):
-    zc = floor_t + cable_d / 2
-    ok = True
-
-    def say(name, good, info):
-        nonlocal ok
-        ok &= good
-        print(f"  [{'OK' if good else 'FEHLER'}] {name}: {info}")
-
-    print("Prüfungen:")
-    ln = straight_b.bounding_box().max.X - tongue_len
-    cable = Pos(ln / 2, 0, zc) * Rot(0, 90, 0) * Cylinder(cable_d / 2, ln - 2)
-    v = vol(cable, straight_b) + vol(cable, straight_l)
-    say("Kabel Ø4 im geraden Kanal", v < 1e-3, f"Überschneidung {v:.4f} mm³")
-    with BuildSketch(Plane.YZ) as s:
-        with Locations((0, zc)):
-            Circle(cable_d / 2)
-    arc_cable = revolve(s.sketch, corner_axis(), 90)
-    v = vol(arc_cable, cb) + vol(arc_cable, cl)
-    say("Kabel Ø4 in der Ecke (R%.0f Mitte, innen R%.0f)" % (corner_r, corner_r - cable_d / 2), v < 1e-3,
-        f"Überschneidung {v:.4f} mm³")
-    d = vol(straight_b, straight_l)
-    say("Deckel/Unterteil ohne Überschneidung", d < 1e-3, f"{d:.4f} mm³, Mindestabstand {straight_b.distance_to(straight_l):.2f} mm")
-    o = in_hw + wall_t
-    say("Rast: Haken greift unter Wulst", True,
-        f"Überdeckung {(o + bead) - (lid_hw - lid_t - hook_in):.2f} mm, Spiel Haken-Wand {(lid_hw - lid_t - hook_in) - o:.2f}")
-    head = Pos(0, 0, 0) * Cone(2.0, 4.0, 2.0)            # Senkkopf Ø8 90°
-    sink = csk_d / 2 - 4.0                                # Kopf sitzt so viel tiefer
-    head = Pos(screw_positions(ln)[0], 0, floor_t - sink - 1.0) * head
-    v = vol(head, straight_b)
-    say("Schraubenkopf Ø8 bündig", v < 0.05 and sink >= 0, f"Kopf {sink:.2f} mm unter Bodenoberfläche, Überschneidung {v:.3f} mm³")
-    sw = switch_dummy()
-    v = vol(sw, hold)
-    say(f"Schalter {sw_l:g}x{sw_w}x{sw_h:g} + Kegel {cone_l:g} ({cone_w0:g}->{cone_w1:g}) passt in Halter", v < 1e-3, f"Überschneidung {v:.4f} mm³, Spiel {sw_clear} je Seite")
-    cover = sw_w / 2 - (sw_w / 2 + sw_clear - lip_in)
-    say("Rastnasen halten Schalter", cover > 0, f"Nase überdeckt Schalterkante um {cover:.2f} mm, {lip_below_top} mm unter Oberseite")
-    # Kabel-Rampe im Halter: Kabelunterkante muss über Schlitzboden liegen
-    z_out, z_tip = floor_t, floor_t + sw_h / 2 - cable_d / 2
-    say("Kabelrampe Halter", z_tip >= tip_bot and slot_w >= cable_d + 0.4,
-        f"Schlitz {slot_w} breit, Boden {floor_t}->{tip_bot:.1f}, Kabelunterkante {z_out}->{z_tip:.1f}")
-    return ok
 
 
 # --- Druck-Platten -----------------------------------------------------------
@@ -414,90 +287,49 @@ def to_bed(shape):
     return Pos(-bb.min.X, -bb.min.Y, -bb.min.Z) * shape
 
 
-def pack(items, bed=256, margin=6, gap=5):
-    """Einfaches Regal-Packen (Bounding-Box). items: [(name, shape)] -> [[(name, placed)]]"""
-    items = sorted(items, key=lambda it: -it[1].bounding_box().size.X)
-    plates, cur, x, y, row_h = [], [], margin, margin, 0
-    for name, sh in items:
-        sh = to_bed(sh)
-        bb = sh.bounding_box().size
-        if x + bb.X > bed - margin:
-            x, y, row_h = margin, y + row_h + gap, 0
-        if y + bb.Y > bed - margin:
-            plates.append(cur)
-            cur, x, y, row_h = [], margin, margin, 0
-        cur.append((name, Pos(x, y, 0) * sh))
-        x += bb.X + gap
-        row_h = max(row_h, bb.Y)
-    if cur:
-        plates.append(cur)
-    return plates
+def checks(hold):
+    ok = True
+
+    def say(name, good, info):
+        nonlocal ok
+        ok &= good
+        print(f"  [{'OK' if good else 'FEHLER'}] {name}: {info}")
+
+    print("Prüfungen:")
+    sw = switch_dummy()
+    v = vol(sw, hold)
+    say(f"Schalter {sw_l:g}x{sw_w}x{sw_h:g} + Kegel {cone_l:g} ({cone_w0:g}->{cone_w1:g}) passt in Halter", v < 1e-3,
+        f"Überschneidung {v:.4f} mm³, Spiel {sw_clear} je Seite")
+    cover = sw_w / 2 - (sw_w / 2 + sw_clear - lip_in)
+    say("Rastnasen halten Schalter", cover > 0, f"Nase überdeckt Schalterkante um {cover:.2f} mm, {lip_below_top} mm unter Oberseite")
+    z_tip = floor_t + sw_h / 2 - cable_d / 2
+    say("Kabelrampe Halter", z_tip >= tip_bot and slot_w >= cable_d + 0.4,
+        f"Schlitz {slot_w} breit, Boden {floor_t}->{tip_bot:.1f}, Kabelunterkante {floor_t}->{z_tip:.1f}")
+    sink = csk_d / 2 - 4.0
+    head = Pos(bore_x, 0, floor_t - sink - 1.0) * Cone(2.0, 4.0, 2.0)
+    v = vol(head, hold)
+    say("Schraubenkopf Ø8 bündig", v < 0.05, f"Kopf {sink:.2f} mm unter Bodenoberfläche, Überschneidung {v:.3f} mm³")
+    prev = Pos(-x_end - 40, 0, 0) * base_straight(40, holes=False)   # altes Kanalprofil davor / danach
+    nxt = Pos(x_end, 0, 0) * base_straight(40, holes=False)
+    v = vol(prev, hold) + vol(nxt, hold)
+    say("Anschluss an das kleine Kanalprofil (Zungen/Schlitze)", v < 1e-3, f"Überschneidung {v:.4f} mm³")
+    say("gültiger Einzelkörper", hold.is_valid and len(hold.solids()) == 1, f"solids={len(hold.solids())}")
+    return ok
 
 
 if __name__ == "__main__":
-    lengths = [ln for run in runs.values() for ln in run]
-    print("Strecke -> gerade Stücke:", runs)
-
-    cb, cl = corner_base(), corner_lid()
+    os.makedirs(EXPORTS, exist_ok=True)
     hold = switch_holder()
-    parts = {                                   # Druckteile (Druckorientierung = Einbaulage, Deckel -lid_gap)
-        "ecke_unterteil": cb,
-        "ecke_deckel": Pos(0, 0, -lid_gap) * cl,
-        "endkappe_zunge_unterteil": cap_base(True),
-        "endkappe_buchse_unterteil": cap_base(False),
-        "endkappe_deckel": Pos(0, 0, -lid_gap) * cap_lid(),
-        "schalterhalter": hold,
-    }
-    counts = {"ecke_unterteil": 2, "ecke_deckel": 2, "endkappe_zunge_unterteil": 1,
-              "endkappe_buchse_unterteil": 1, "endkappe_deckel": 2, "schalterhalter": 1}
-    for ln in sorted(set(lengths)):
-        key = f"gerade_{ln:g}"
-        parts[key + "_unterteil"] = base_straight(ln)
-        parts[key + "_deckel"] = Pos(0, 0, -lid_gap) * lid_straight(ln)
-        counts[key + "_unterteil"] = counts[key + "_deckel"] = lengths.count(ln)
-
-    sb, sl = parts[f"gerade_{lengths[0]:g}_unterteil"], lid_straight(lengths[0])
-    all_ok = checks(sb, sl, cb, cl, hold)
-
-    print("\nStückliste:")
-    for key, p in parts.items():
-        bb = p.bounding_box().size
-        print(f"  {counts[key]}x {key:32s} {bb.X:6.1f} x {bb.Y:5.1f} x {bb.Z:4.1f} mm  valid={p.is_valid}")
-        export_step(p, f"{EXPORTS}/{NAME}_{key}.step")
-        export_stl(p, f"{EXPORTS}/{NAME}_{key}.stl")
-
-    items = [(f"{k}_{i + 1}", p) for k, p in parts.items() for i in range(counts[k])]
-    for i, plate in enumerate(pack(items)):
-        m = Mesher()
-        for name, sh in plate:
-            m.add_shape(sh, part_number=name)
-        path = f"{EXPORTS}/{NAME}_platte{i + 1}.3mf"
-        m.write(path)
-        print(f"Platte {i + 1}: {len(plate)} Teile -> {path}")
-        show(*[sh for _, sh in plate], name=f"platte{i + 1}", names=[n for n, _ in plate], quiet=True)
-
-    m = Mesher()                                  # Halter allein (zum Nachdrucken)
-    m.add_shape(to_bed(hold), part_number="schalterhalter")
-    m.write(f"{EXPORTS}/{NAME}_schalterhalter.3mf")
-
-    # Einzelansichten
-    for key in ("ecke_unterteil", "schalterhalter", "endkappe_zunge_unterteil"):
-        show(parts[key], name=key, quiet=True)
-    show(Pos(0, 0, -lid_gap) * cl, name="ecke_deckel", quiet=True)
-
-    # Baugruppe: Ecke links - Gerade - Halter - Gerade - Ecke rechts (Demo-Länge 80), mit Kabel und Schalter
-    demo = 80
-    left = Pos(-x_end - demo - corner_r - corner_stub, corner_r, 0) * Rot(0, 0, -90)
-    right = Pos(x_end + demo + corner_stub, 0, 0)
-    bases = [left * cb, Pos(-x_end - demo, 0, 0) * base_straight(demo), hold, Pos(x_end, 0, 0) * base_straight(demo),
-             right * cb]
-    lids = [left * cl, Pos(-x_end - demo, 0, 0) * lid_straight(demo), Pos(x_end, 0, 0) * lid_straight(demo), right * cl]
+    all_ok = checks(hold)
+    bb = hold.bounding_box().size
+    print(f"Schalterhalter {bb.X:.1f} x {bb.Y:.1f} x {bb.Z:.1f} mm")
+    export_step(hold, f"{EXPORTS}/schalterhalter.step")
+    export_stl(hold, f"{EXPORTS}/schalterhalter.stl")
+    m = Mesher()
+    m.add_shape(Pos(128, 128, 0) * Pos(0, 0, -hold.bounding_box().min.Z) * hold, part_number="schalterhalter")
+    m.write(f"{EXPORTS}/schalterhalter.3mf")
     sw = switch_dummy()
-    show(*bases, *lids, sw, name="baugruppe", names=["Ecke L", "Gerade L", "Schalterhalter", "Gerade R", "Ecke R",
-                                                      "Deckel Ecke L", "Deckel L", "Deckel R", "Deckel Ecke R", "Schalter"],
-         colors=["#e8e8e8"] * 5 + ["#f4f4f4"] * 4 + ["#2b2b2b"], quiet=True)
+    show(hold, name="schalterhalter", quiet=True)
     show(hold, sw, name="schalterhalter_mit_schalter", names=["Schalterhalter", "Schalter"],
          colors=["#e8e8e8", "#2b2b2b"], quiet=True)
-    show(*bases, sw, name="baugruppe_offen", names=["Ecke L", "Gerade L", "Schalterhalter", "Gerade R", "Ecke R", "Schalter"],
-         colors=["#e8e8e8"] * 5 + ["#2b2b2b"], quiet=True)
-    print("\nalle Prüfungen OK" if all_ok else "\nPRÜFUNG FEHLGESCHLAGEN")
+    print("alle Prüfungen OK" if all_ok else "PRÜFUNG FEHLGESCHLAGEN")
