@@ -64,4 +64,17 @@ Alle Maße in mm.
 - Unterteile liegen flach. Deckel drucken mit den Schenkeln nach unten (in Einbaulage, 0.2 tiefer gesetzt).
 - Bei M und vor allem L hängt der flache Deckelbogen innen über. Dafür Stützen setzen (Baum-Stützen, nur auf der Druckplatte). S geht vermutlich ohne. Das ist ungetestet.
 - Die Rastung ist nur beim Schalterhalter mit dem kleinen Profil getestet. Bei S/M/L skaliert der Wulst mit der Größe (Überdeckung 0.3 / 0.4 / 0.5), ist aber nicht gedruckt.
-- **Schalterhalter:** Seine Enden passen zum ersten, kleinen Kanalprofil (Unterteil 11.2 breit), nicht zum ovalen Kanal.
+
+## Schalterhalter (S-Kanal)
+
+`schalterhalter/schalterhalter.py` erzeugt den Halter für den Inline-Wippschalter (Körper 64 × 15.5 × 13, Knickschutz-Kegel 21 mm, 14 → 6). Er wird zwischen zwei S-Teile gesteckt.
+
+- **Maße:** 137.6 × 20.6 × 15.0 mm. Die Stirnseiten haben die Außenkontur des S-Kanals (20.6 × 8.6).
+- **Tasche und Rastnasen:** unverändert aus der getesteten Version. Der Schalter liegt oben offen, damit man die Wippe drücken kann.
+- **Rampen:** Davor und dahinter liegt je ein 22 mm langer Block. Darin läuft das Kabel in einem oben offenen Schlitz (5.0 breit, für Kabel bis Ø4.5) von der Schaltermitte auf die Kabelhöhe des Kanals.
+- **Steckverbindung:** wie bei den Kanalteilen. Bei −X sind Bodenschlitze, bei +X Bodenzungen, Spiel 0.2. Davor und danach passen Geraden, Bögen und Endkappen der Größe S. Die Kanaldeckel enden an den Stirnseiten.
+- **Befestigung:** im Taschenboden unter dem Schalter.
+  - 2 Schrauben (Ø4.3, Senkung Ø8.5, Kopf 0.25 unter dem Boden) und 2 Nägel (Ø1.8).
+  - Erst festschrauben, dann den Schalter einrasten.
+- **Drucken:** `exports/schalterhalter/schalterhalter.3mf`, flach, ohne Stützen.
+- **Renders:** `renders/schalterhalter/` (iso, mit Schalter, Schnitt, im Kanal).
