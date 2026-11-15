@@ -1,6 +1,6 @@
 # Kabelführung
 
-Ein geschlossener Kabelkanal mit flachem, ovalem Deckel in drei Größen (S, M, L), dazu der Schalterhalter für den Inline-Wippschalter.
+Ein geschlossener Kabelkanal mit flachem, ovalem Deckel (innen flache Brücke, stützenfrei druckbar) in drei Größen (S, M, L), dazu der Schalterhalter für den Inline-Wippschalter.
 
 ## Ordner
 
@@ -36,9 +36,9 @@ Alle Maße in mm.
 
 | Größe | außen B × H | innen B × H | Wand / Deckel / Boden | Wulst | Bogen R (Mitte / innen / außen) | passt |
 |---|---|---|---|---|---|---|
-| S | 20.6 × 8.6 | 15.0 × 5.4 | 1.2 / 1.0 / 2.2 | 0.4 | 30 / 22.5 / 40.3 | 3 × Ø4.5 |
-| M | 31.9 × 13.0 | 24.5 × 9.2 | 1.6 / 1.4 / 2.4 | 0.5 | 45 / 32.8 / 61.0 | 3 × Ø7.5 oder 6 × Ø4.5 |
-| L | 49.2 × 24.2 | 40.0 × 19.6 | 2.0 / 1.8 / 2.8 | 0.6 | 65 / 45.0 / 89.6 | Ø10 + 3 × Ø7.5 oder 13 × Ø4.5 |
+| S | 22.6 × 9.9 | 15.0 × 5.4 | 1.6 / 1.6 / 2.2 | 0.4 | 30 / 22.5 / 41.3 | 3 × Ø4.5 |
+| M | 33.9 × 14.8 | 24.5 × 9.2 | 2.0 / 2.0 / 2.4 | 0.5 | 45 / 32.8 / 62.0 | 3 × Ø7.5 oder 6 × Ø4.5 |
+| L | 51.2 × 26.2 | 40.0 × 19.6 | 2.4 / 2.4 / 2.8 | 0.6 | 65 / 45.0 / 90.6 | Ø10 + 3 × Ø7.5 oder 13 × Ø4.5 |
 
 - **Geraden:** 250 mm lang, die Zungen stehen 8 mm vor.
   - Schrauben (Ø4.3, Senkung Ø8.5) sitzen 25 mm von den Enden, in der Mitte und bei M/L dazwischen. Nagellöcher (Ø1.8) liegen jeweils dazwischen.
@@ -62,14 +62,17 @@ Alle Maße in mm.
 ## Drucken
 
 - Unterteile liegen flach. Deckel drucken mit den Schenkeln nach unten (in Einbaulage, 0.2 tiefer gesetzt).
-- Bei M und vor allem L hängt der flache Deckelbogen innen über. Dafür Stützen setzen (Baum-Stützen, nur auf der Druckplatte). S geht vermutlich ohne. Das ist ungetestet.
+- **Keine Stützen.** Der Deckel ist innen so geformt wie beim ersten Kanal für die Weltkarte (der gut gedruckt hat): senkrechte Schenkel, dann 45°-Fasen, oben eine flache Brücke quer zum Kanal (S 13 mm, M 19 mm, L 24 mm). Außen bleibt die runde Form (Superellipse). Stützen ausschalten, sonst setzt der Slicer sie unter die Brücke.
+- Wände und Deckel sind 4 Linien dick (S 1.6, M 2.0, L 2.4 mm), damit nichts als dünne Einzellamelle steht.
+- Die langen Deckel stehen nur auf den zwei Schenkeln (je ca. 2 mm). Haftung: Brim außen 4–5 mm (oder Mauseohren an den Enden), Bett sauber, erste Schicht nicht zu schnell.
+- Empfohlen: 0.2 mm Schichten, Wände 4, Brücken-Lüfter 100 %.
 - Die Rastung ist nur beim Schalterhalter mit dem kleinen Profil getestet. Bei S/M/L skaliert der Wulst mit der Größe (Überdeckung 0.3 / 0.4 / 0.5), ist aber nicht gedruckt.
 
 ## Schalterhalter (S-Kanal)
 
 `schalterhalter/schalterhalter.py` erzeugt den Halter für den Inline-Wippschalter (Körper 64 × 15.5 × 13, Knickschutz-Kegel 21 mm, 14 → 6). Er wird zwischen zwei S-Teile gesteckt.
 
-- **Maße:** 137.6 × 20.6 × 15.0 mm. Die Stirnseiten haben die Außenkontur des S-Kanals (20.6 × 8.6).
+- **Maße:** 137.6 × 22.6 × 15.0 mm. Die Stirnseiten haben die Außenkontur des S-Kanals (22.6 × 9.9).
 - **Tasche und Rastnasen:** unverändert aus der getesteten Version. Der Schalter liegt oben offen, damit man die Wippe drücken kann.
 - **Rampen:** Davor und dahinter liegt je ein 22 mm langer Block. Darin läuft das Kabel in einem oben offenen Schlitz (5.0 breit, für Kabel bis Ø4.5) von der Schaltermitte auf die Kabelhöhe des Kanals.
 - **Steckverbindung:** wie bei den Kanalteilen. Bei −X sind Bodenschlitze, bei +X Bodenzungen, Spiel 0.2. Davor und danach passen Geraden, Bögen und Endkappen der Größe S. Die Kanaldeckel enden an den Stirnseiten.

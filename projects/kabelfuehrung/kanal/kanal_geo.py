@@ -31,6 +31,44 @@ def ell(cy, cz, a, b, t0, t1, n=32):
              cz + b * math.sin(math.radians(t0 + (t1 - t0) * i / n))) for i in range(n + 1)]
 
 
+def dome_inner(li, zs, b, n=20):
+    """Innenkontur Deckel (rechts -> links) über der Ellipse (Halbachsen li, b, Mitte (0, zs)): Ellipse bis zur
+    45°-Tangente, dann 45°-Fase bis zur Ellipsenspitze, oben flache Brücke. Schließt die Ellipse ganz ein
+    (Innenraum wird nur größer) und druckt mit dem Wulst nach oben ohne Stützen (max. 45° Überhang + Brücke)."""
+    t45 = math.atan2(b, li)
+    yt, zt = li * math.cos(t45), zs + b * math.sin(t45)
+    yb = yt - (zs + b - zt)
+    right = [(li * math.cos(t45 * i / n), zs + b * math.sin(t45 * i / n)) for i in range(n + 1)]
+    return right + [(yb, zs + b), (-yb, zs + b)] + [(-y, z) for y, z in reversed(right)], 2 * yb
+
+
+def superell(cy, cz, a, b, ex, t0, t1, n=48):
+    """Punkte auf einer Superellipse |y/a|^ex + |z/b|^ex = 1 von t0 bis t1 Grad."""
+    out = []
+    for i in range(n + 1):
+        t = math.radians(t0 + (t1 - t0) * i / n)
+        c, s = math.cos(t), math.sin(t)
+        out.append((cy + a * math.copysign(abs(c) ** (2 / ex), c), cz + b * math.copysign(abs(s) ** (2 / ex), s)))
+    return out
+
+
+def dome_height(inner, lo, zs, t, ex, b0):
+    """Kleinste Halbachse b der äußeren Superellipse, bei der die Deckelschale überall >= t dick ist."""
+    def dense(pts, step=.05):
+        out = []
+        for a, b in zip(pts, pts[1:]):
+            k = max(2, int(math.dist(a, b) / step))
+            out += [(a[0] + (b[0] - a[0]) * i / k, a[1] + (b[1] - a[1]) * i / k) for i in range(k)]
+        return out + [pts[-1]]
+    pin = dense(inner)
+    b = b0
+    while True:
+        po = superell(0, zs, lo, b, ex, 0, 180, 400)
+        if min(math.dist(p, q) for p in pin[::4] for q in po) >= t - 1e-3:
+            return b
+        b += .05
+
+
 def box(x0, x1, y0, y1, z0, z1):
     return Pos(x0, y0, z0) * Box(x1 - x0, y1 - y0, z1 - z0, align=(Align.MIN, Align.MIN, Align.MIN))
 

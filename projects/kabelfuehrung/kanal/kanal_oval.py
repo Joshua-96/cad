@@ -1,7 +1,7 @@
 """Kabelkanal "breit-oval" in drei Größen S / M / L: 250 mm Geraden, 90°/45°-Bögen, Endkappen.
 
 Unterteil + aufgeklipster Deckel (Haken innen an den Deckelschenkeln unter einem Wulst außen an den Unterteil-Wänden),
-flacher Ellipsenbogen, Schrauben- (Ø4.3, Senkung Ø8.5) und Nagellöcher (Ø1.8, Senkung Ø3.2) im Boden unter den Kabeln.
+Deckel innen: Ellipse -> 45°-Fase -> flache Brücke (stützenfrei), außen Superellipse; Schrauben- (Ø4.3, Senkung Ø8.5) und Nagellöcher (Ø1.8, Senkung Ø3.2) im Boden unter den Kabeln.
 Steckverbindung: flache Zungen im Boden nahe den Wänden (nichts ragt in den Kabelraum); jedes Teil hat hinten (-X,
 Fluss-Anfang) die Schlitze und vorne die Zungen. Bei M/L zwei versetzte Lochreihen nahe den Wänden.
 Bögen: gerade Stummel (für die Steckverbindung) + Kreisbogen um die Hochachse, Mittellinien-Radius R je Größe.
@@ -33,7 +33,7 @@ from build123d import (
 )
 from cadview import show
 
-from kanal_geo import box, csk, csk_d, ell, extent, face, nail, nail_d, vol
+from kanal_geo import box, csk, csk_d, dome_height, dome_inner, extent, face, nail, nail_d, superell, vol
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT = os.path.dirname(HERE)
@@ -46,6 +46,7 @@ gap = 0.2                # Deckel steht über der Platte
 tongue_len, clear = 8.0, 0.2
 stub = 12.0              # gerade Stummel an den Bögen (Schlitze 8.2 / Zungen 8 tief)
 bed, bed_margin = 256, 3
+dome_ex = 2.5             # Exponent der äußeren Deckel-Superellipse (2 = Ellipse; höher = flacher/breiter)
 
 
 def row_holes(rows, n_screw):
@@ -65,15 +66,15 @@ SIZES = {
     # lid_t: Deckel, z_s: Beginn Bogen, b_in: Bogenhöhe innen, tw: Zungenbreite, rows: Lochreihen (y),
     # cap_len / cap_end: Kappenlänge / Stirnwand, R: Mittellinien-Radius der Bögen (~6x größtes Kabel),
     # layouts: {Name: [(y, z-Mitte über Boden, Ø)]}
-    "S": dict(hw=7.5, ft=2.2, wt=1.2, wtop=3.2, bead=.4, lid_t=1.0, z_s=3.6, b_in=4.0, tw=3.0, rows=[0.0],
+    "S": dict(hw=7.5, ft=2.2, wt=1.6, wtop=3.2, bead=.4, lid_t=1.6, z_s=3.6, b_in=4.0, tw=3.0, rows=[0.0],
               n_screw=3, cap_len=14.0, cap_end=1.2, R=30.0,
               layouts={"3x Ø4.5": [(-4.75, 2.25, 4.5), (0, 2.25, 4.5), (4.75, 2.25, 4.5)]}),
-    "M": dict(hw=12.25, ft=2.4, wt=1.6, wtop=4.0, bead=.5, lid_t=1.4, z_s=4.4, b_in=7.2, tw=4.0, rows=[6.25, -6.25],
+    "M": dict(hw=12.25, ft=2.4, wt=2.0, wtop=4.0, bead=.5, lid_t=2.0, z_s=4.4, b_in=7.2, tw=4.0, rows=[6.25, -6.25],
               n_screw=5, cap_len=16.0, cap_end=1.6, R=45.0,
               layouts={"3x Ø7.5": [(-8.0, 3.75, 7.5), (0, 3.75, 7.5), (8.0, 3.75, 7.5)],
                        "6x Ø4.5": [(y, 2.25, 4.5) for y in (-9.5, -4.75, 0, 4.75, 9.5)]
                        + [(2.375, 2.25 + 3.85, 4.5)]}),
-    "L": dict(hw=20.0, ft=2.8, wt=2.0, wtop=5.0, bead=.6, lid_t=1.8, z_s=5.4, b_in=17.0, tw=5.0, rows=[14.0, -14.0],
+    "L": dict(hw=20.0, ft=2.8, wt=2.4, wtop=5.0, bead=.6, lid_t=2.4, z_s=5.4, b_in=17.0, tw=5.0, rows=[14.0, -14.0],
               n_screw=5, cap_len=18.0, cap_end=2.0, R=65.0,
               layouts={"Ø10 + 3x Ø7.5": [(-12.0, 5.0, 10), (-3.0, 3.75, 7.5), (5.0, 3.75, 7.5), (13.0, 3.75, 7.5)],
                        "13x Ø4.5": [(-14.25 + i * 4.75, 2.25, 4.5) for i in range(7)]
@@ -91,8 +92,12 @@ def build_size(key, p):
                  (hw, ft), (-hw, ft), (-hw, wtop), (-wo, wtop), (-wo, 2.2), (-wo - b, 1.8), (-wo - b, 1.2),
                  (-wo, 1.2)])
     z_top_in = p["z_s"] + p["b_in"]
-    outer_pts = [(-lo, gap), (lo, gap)] + ell(0, p["z_s"], lo, p["b_in"] + p["lid_t"], 0, 180, 48)
-    inner_pts = [(-li, gap - 1), (li, gap - 1)] + ell(0, p["z_s"], li, p["b_in"], 0, 180, 48)
+    # Innen: Ellipse -> 45°-Fase -> flache Brücke (stützenfrei mit Wulst nach oben); außen Superellipse, so hoch,
+    # dass die Schale überall >= lid_t dick ist
+    dome, bridge = dome_inner(li, p["z_s"], p["b_in"])
+    b_out = dome_height(dome, lo, p["z_s"], p["lid_t"], dome_ex, p["b_in"] + p["lid_t"])
+    outer_pts = [(-lo, gap), (lo, gap)] + superell(0, p["z_s"], lo, b_out, dome_ex, 0, 180, 64)
+    inner_pts = [(-li, gap - 1), (li, gap - 1)] + dome
     lid = face(outer_pts) - face(inner_pts)
     tip = wo + .1                      # Hakenspitze 0.1 vor der Wand -> Überdeckung bead - 0.1
     for s in (1, -1):
@@ -105,7 +110,7 @@ def build_size(key, p):
     h_exit = max(z + d / 2 for lay in p["layouts"].values() for _, z, d in lay) + .6
     exit_face = face(inner_pts) & face([(-hw, -1), (hw, -1), (hw, ft + h_exit), (-hw, ft + h_exit)])
     return dict(key=key, p=p, base=base, lid=lid, outer=face(outer_pts), exit=exit_face, h_exit=h_exit,
-                tongues=tongues, sockets=sockets, screws=screws, nails=nails, W=2 * lo, H=z_top_in + p["lid_t"],
+                tongues=tongues, sockets=sockets, screws=screws, nails=nails, W=2 * lo, H=p["z_s"] + b_out, bridge=bridge,
                 inner_w=2 * hw, inner_h=z_top_in - ft, wo=wo, li=li, lo=lo)
 
 
