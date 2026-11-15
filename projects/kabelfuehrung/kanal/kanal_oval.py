@@ -1,7 +1,7 @@
 """Kabelkanal "breit-oval" in drei Größen S / M / L: 250 mm Geraden, 90°/45°-Bögen, Endkappen.
 
 Unterteil + aufgeklipster Deckel (Haken innen an den Deckelschenkeln unter einem Wulst außen an den Unterteil-Wänden),
-Deckel innen: Ellipse -> 45°-Fase -> flache Brücke (stützenfrei), außen Superellipse; Schrauben- (Ø4.3, Senkung Ø8.5) und Nagellöcher (Ø1.8, Senkung Ø3.2) im Boden unter den Kabeln.
+Deckel: oben flache Bahn, seitlich 45°-Fase + Kreisbogen, wird kopfüber gedruckt (stützenfrei); Schrauben- (Ø4.3, Senkung Ø8.5) und Nagellöcher (Ø1.8, Senkung Ø3.2) im Boden unter den Kabeln.
 Steckverbindung: flache Zungen im Boden nahe den Wänden (nichts ragt in den Kabelraum); jedes Teil hat hinten (-X,
 Fluss-Anfang) die Schlitze und vorne die Zungen. Bei M/L zwei versetzte Lochreihen nahe den Wänden.
 Bögen: gerade Stummel (für die Steckverbindung) + Kreisbogen um die Hochachse, Mittellinien-Radius R je Größe.
@@ -27,13 +27,13 @@ from build123d import (
     Text,
     export_step,
     export_stl,
+    chamfer,
     extrude,
-    fillet,
     revolve,
 )
 from cadview import show
 
-from kanal_geo import box, csk, csk_d, dome_height, dome_inner, extent, face, nail, nail_d, superell, vol
+from kanal_geo import S45, box, csk, csk_d, ell, extent, face, inside, lid_chain, nail, nail_d, vol
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT = os.path.dirname(HERE)
@@ -46,7 +46,6 @@ gap = 0.2                # Deckel steht über der Platte
 tongue_len, clear = 8.0, 0.2
 stub = 12.0              # gerade Stummel an den Bögen (Schlitze 8.2 / Zungen 8 tief)
 bed, bed_margin = 256, 3
-dome_ex = 2.5             # Exponent der äußeren Deckel-Superellipse (2 = Ellipse; höher = flacher/breiter)
 
 
 def row_holes(rows, n_screw):
@@ -66,15 +65,15 @@ SIZES = {
     # lid_t: Deckel, z_s: Beginn Bogen, b_in: Bogenhöhe innen, tw: Zungenbreite, rows: Lochreihen (y),
     # cap_len / cap_end: Kappenlänge / Stirnwand, R: Mittellinien-Radius der Bögen (~6x größtes Kabel),
     # layouts: {Name: [(y, z-Mitte über Boden, Ø)]}
-    "S": dict(hw=7.5, ft=2.2, wt=1.6, wtop=3.2, bead=.4, lid_t=1.6, z_s=3.6, b_in=4.0, tw=3.0, rows=[0.0],
+    "S": dict(hw=7.5, ft=2.2, wt=1.6, wtop=3.2, bead=.4, lid_t=1.6, z_s=3.6, b_in=4.0, tw=3.0, flat=12.0, r_out=3.5, rows=[0.0],
               n_screw=3, cap_len=14.0, cap_end=1.2, R=30.0,
               layouts={"3x Ø4.5": [(-4.75, 2.25, 4.5), (0, 2.25, 4.5), (4.75, 2.25, 4.5)]}),
-    "M": dict(hw=12.25, ft=2.4, wt=2.0, wtop=4.0, bead=.5, lid_t=2.0, z_s=4.4, b_in=7.2, tw=4.0, rows=[6.25, -6.25],
+    "M": dict(hw=12.25, ft=2.4, wt=2.0, wtop=4.0, bead=.5, lid_t=2.0, z_s=4.4, b_in=7.2, tw=4.0, flat=18.0, r_out=5.0, rows=[6.25, -6.25],
               n_screw=5, cap_len=16.0, cap_end=1.6, R=45.0,
               layouts={"3x Ø7.5": [(-8.0, 3.75, 7.5), (0, 3.75, 7.5), (8.0, 3.75, 7.5)],
                        "6x Ø4.5": [(y, 2.25, 4.5) for y in (-9.5, -4.75, 0, 4.75, 9.5)]
                        + [(2.375, 2.25 + 3.85, 4.5)]}),
-    "L": dict(hw=20.0, ft=2.8, wt=2.4, wtop=5.0, bead=.6, lid_t=2.4, z_s=5.4, b_in=17.0, tw=5.0, rows=[14.0, -14.0],
+    "L": dict(hw=20.0, ft=2.8, wt=2.4, wtop=5.0, bead=.6, lid_t=2.4, z_s=5.4, b_in=17.0, tw=5.0, flat=27.0, r_out=7.0, rows=[14.0, -14.0],
               n_screw=5, cap_len=18.0, cap_end=2.0, R=65.0,
               layouts={"Ø10 + 3x Ø7.5": [(-12.0, 5.0, 10), (-3.0, 3.75, 7.5), (5.0, 3.75, 7.5), (13.0, 3.75, 7.5)],
                        "13x Ø4.5": [(-14.25 + i * 4.75, 2.25, 4.5) for i in range(7)]
@@ -92,12 +91,25 @@ def build_size(key, p):
                  (hw, ft), (-hw, ft), (-hw, wtop), (-wo, wtop), (-wo, 2.2), (-wo - b, 1.8), (-wo - b, 1.2),
                  (-wo, 1.2)])
     z_top_in = p["z_s"] + p["b_in"]
-    # Innen: Ellipse -> 45°-Fase -> flache Brücke (stützenfrei mit Wulst nach oben); außen Superellipse, so hoch,
-    # dass die Schale überall >= lid_t dick ist
-    dome, bridge = dome_inner(li, p["z_s"], p["b_in"])
-    b_out = dome_height(dome, lo, p["z_s"], p["lid_t"], dome_ex, p["b_in"] + p["lid_t"])
-    outer_pts = [(-lo, gap), (lo, gap)] + superell(0, p["z_s"], lo, b_out, dome_ex, 0, 180, 64)
-    inner_pts = [(-li, gap - 1), (li, gap - 1)] + dome
+    # Oben flache Bahn (Breite flat), seitlich Kreisbogen + 45°-Fase; Deckel wird kopfüber gedruckt (Bahn aufs Bett).
+    # Innen Parallelkurve im Abstand lid_t. z0 (Beginn der Rundung) so tief wie möglich, aber so, dass der alte
+    # Ellipsen-Innenraum (Kabel) und der Unterteil-Rand ganz im Deckel liegen.
+    t, f2, r = p["lid_t"], p["flat"] / 2, p["r_out"]
+    old_in = ell(0, p["z_s"], li - .01, p["b_in"] - .01, 0, 180, 64)
+    base_pts = [q for q in base.vertices()]
+    z0 = gap + 1.0
+    while True:
+        top = z0 + (lo - f2) + (2 * S45 - 1) * r
+        oc, _ = lid_chain(lo, z0, top, f2)
+        ic, _ = lid_chain(li, z0, top - t, f2 - (math.sqrt(2) - 1) * t)
+        ipoly = [(-li, gap - 1), (li, gap - 1)] + ic
+        if all(inside(q, ipoly) for q in old_in) and all(inside((q.Y, q.Z + .1), ipoly) for q in base_pts):
+            break
+        z0 += .05
+    outer_pts = [(-lo, gap), (lo, gap)] + oc
+    inner_pts = ipoly
+    seg = [(a, b) for a, b in zip(oc, oc[1:]) if abs(b[1] - a[1]) > 1e-6]
+    overhang = max(math.degrees(math.atan2(abs(b[0] - a[0]), abs(b[1] - a[1]))) for a, b in seg)
     lid = face(outer_pts) - face(inner_pts)
     tip = wo + .1                      # Hakenspitze 0.1 vor der Wand -> Überdeckung bead - 0.1
     for s in (1, -1):
@@ -110,7 +122,7 @@ def build_size(key, p):
     h_exit = max(z + d / 2 for lay in p["layouts"].values() for _, z, d in lay) + .6
     exit_face = face(inner_pts) & face([(-hw, -1), (hw, -1), (hw, ft + h_exit), (-hw, ft + h_exit)])
     return dict(key=key, p=p, base=base, lid=lid, outer=face(outer_pts), exit=exit_face, h_exit=h_exit,
-                tongues=tongues, sockets=sockets, screws=screws, nails=nails, W=2 * lo, H=p["z_s"] + b_out, bridge=bridge,
+                tongues=tongues, sockets=sockets, screws=screws, nails=nails, W=2 * lo, H=top, z0=z0, overhang=overhang, hook=li - (wo + .1),
                 inner_w=2 * hw, inner_h=z_top_in - ft, wo=wo, li=li, lo=lo)
 
 
@@ -174,7 +186,7 @@ def cap_lid(v, kind, open_):
     edges = [e for e in plate0.edges().filter_by_position(Axis.X, cl - .01, cl + .01) if e.center().Z > gap + .05]
     for r_round in (ce - .2, (ce - .2) / 2, 0):
         try:
-            end = fillet(edges, r_round) if r_round else plate0
+            end = chamfer(edges, r_round) if r_round else plate0   # Fase statt Rundung: kopfüber ohne Überhang
             if open_:
                 end -= Pos(cl - ce - 1, 0, 0) * extrude(v["exit"], ce + 2)
             c = lid + end
@@ -284,6 +296,8 @@ def check(v, base, lid, caps):
     d = base.distance_to(lid)
     say("Deckel/Unterteil", vol(base, lid) < 1e-3 and d > .05, f"keine Überschneidung, Mindestabstand {d:.2f}")
     say("Rastung", True, f"Haken greift {p['bead'] - .1:.1f} mm unter den Wulst, Deckel {p['lid_t']} / Wand {p['wt']}")
+    say("Kopfüber-Druck Außenkontur", v["overhang"] <= 45.01, f"max. Überhang {v['overhang']:.1f}° (Bahn {p['flat']} mm)")
+    say("Kopfüber-Druck Haken", v["hook"] <= .71, f"Hakenfläche hängt {v['hook']:.2f} mm waagrecht über")
     for x, y in v["screws"][:2]:
         say(f"Schraubenkopf Ø8 bündig (x {x:.0f}, y {y:+.1f})", vol(head_at(x, y, p["ft"]), base) < .05,
             f"Kopf {csk_d / 2 - 4.0:.2f} unter Bodenoberfläche ({p['ft']})")
@@ -343,6 +357,12 @@ def check_bend(v, ang, bl, br, lid, base, slid):
 
 
 # --- Druckplatten ---------------------------------------------------------
+def flip(s):
+    """Deckel kopfüber in Druckorientierung: flache Bahn auf Z=0, Schenkel mit Haken nach oben."""
+    s = Rot(180, 0, 0) * s
+    return Pos(0, 0, -s.bounding_box().min.Z) * s
+
+
 def plate(long_parts, cap_parts):
     """Lange Teile nebeneinander diagonal (45°) in der Bettmitte, Kappen in die freien Ecken."""
     def centred(s, dy):
@@ -439,14 +459,14 @@ if __name__ == "__main__":
             all_ok &= check_bend(v, ang, bl, br, bd, base, lid)
             bends[ang] = (bl, br, bd)
 
-        parts = {"gerade_unterteil": base, "gerade_deckel": Pos(0, 0, -gap) * lid,
+        parts = {"gerade_unterteil": base, "gerade_deckel": flip(lid),
                  "kappe_buchse_unterteil": caps["buchse"], "kappe_zunge_unterteil": caps["zunge"],
-                 "kappe_deckel_zu": Pos(0, 0, -gap) * caps["lid_zu"],
-                 "kappe_deckel_offen": Pos(0, 0, -gap) * caps["lid_offen"]}
+                 "kappe_deckel_zu": flip(caps["lid_zu"]),
+                 "kappe_deckel_offen": flip(caps["lid_offen"])}
         for ang, (bl, br, bd) in bends.items():
             parts[f"bogen{ang}_links_unterteil"] = bl
             parts[f"bogen{ang}_rechts_unterteil"] = br
-            parts[f"bogen{ang}_deckel"] = Pos(0, 0, -gap) * bd
+            parts[f"bogen{ang}_deckel"] = flip(bd)
         for n, s in parts.items():
             export_step(s, f"{out}/kanal_{k}_{n}.step")
             export_stl(s, f"{out}/kanal_{k}_{n}.stl")
@@ -484,6 +504,12 @@ if __name__ == "__main__":
         show(base & cut, Pos(0, v["W"] + 8, 0) * (lid & cut), *cables(v, lay, 0, 110),
              name=f"kanal_{k}_offen", names=["Unterteil", "Deckel (daneben)"] + [f"Kabel {i}" for i in range(len(lay))],
              colors=["#d9d9d9", "#f2f2f2"] + ["#333333"] * len(lay), alphas=[1, .5] + [.6] * len(lay), quiet=True)
+        piece = box(0, 40, -40, 40, -1, 40)
+        show(flip(lid & piece), name=f"kanal_{k}_deckel_druck", names=["Deckel (kopfüber, Druckorientierung)"],
+             quiet=True)
+        show(base & piece, lid & piece, *cables(v, lay, 0, 40), name=f"kanal_{k}_einbau",
+             names=["Unterteil", "Deckel"] + [f"Kabel {i}" for i in range(len(lay))],
+             colors=["#d9d9d9", "#7fb8e6"] + ["#333333"] * len(lay), quiet=True)
         bl, br, bd = bends[90]
         cs = bend_cables(v, lay, 90)
         show(bl, Pos(0, 0, v["H"] + 6) * bd, *cs, name=f"kanal_{k}_bogen90",

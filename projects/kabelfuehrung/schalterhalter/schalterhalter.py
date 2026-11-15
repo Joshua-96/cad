@@ -43,7 +43,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(PROJECT, "kanal"))
 import kanal_oval as ko  # noqa: E402
-from kanal_geo import csk, ell, face, nail, superell, vol  # noqa: E402
+from kanal_geo import csk, ell, face, lid_chain, nail, vol  # noqa: E402
 
 EXPORTS = os.path.join(PROJECT, "exports", "schalterhalter")
 V = ko.build_size("S", ko.SIZES["S"])       # S-Kanalprofil (Anschluss)
@@ -106,9 +106,11 @@ def xz_poly(pts, half_w):
 
 
 def oval_section(x, z_s, top, n=40):
-    """Querschnitt bei x: unten flach (volle Breite des S-Deckels), oben Superellipse wie der S-Deckel bis Höhe top."""
+    """Querschnitt bei x: unten flach (volle Breite des S-Deckels), oben wie der S-Deckel (Rundung + Fase + flache
+    Bahn) bis Höhe top; Bogenradius ergibt sich aus der Höhe."""
     lo = V["lo"]
-    return Pos(x, 0, 0) * face([(-lo, 0), (lo, 0)] + superell(0, z_s, lo, top - z_s, ko.dome_ex, 0, 180, n))
+    chain, _ = lid_chain(lo, z_s, top, V["p"]["flat"] / 2)
+    return Pos(x, 0, 0) * face([(-lo, 0), (lo, 0)] + chain)
 
 
 def ramp_block(sgn):
@@ -119,7 +121,7 @@ def ramp_block(sgn):
     xe = sgn * x_end
     s_a = oval_section(xa, hold_top - 6, hold_top)
     s_b = oval_section(xb, hold_top - 6, hold_top)
-    s_e = oval_section(xe, p["z_s"], V["H"])
+    s_e = oval_section(xe, V["z0"], V["H"])
     blk = loft([s_a, s_b], ruled=True) + loft([s_b, s_e], ruled=True)
     return blk
 

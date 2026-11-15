@@ -31,42 +31,30 @@ def ell(cy, cz, a, b, t0, t1, n=32):
              cz + b * math.sin(math.radians(t0 + (t1 - t0) * i / n))) for i in range(n + 1)]
 
 
-def dome_inner(li, zs, b, n=20):
-    """Innenkontur Deckel (rechts -> links) über der Ellipse (Halbachsen li, b, Mitte (0, zs)): Ellipse bis zur
-    45°-Tangente, dann 45°-Fase bis zur Ellipsenspitze, oben flache Brücke. Schließt die Ellipse ganz ein
-    (Innenraum wird nur größer) und druckt mit dem Wulst nach oben ohne Stützen (max. 45° Überhang + Brücke)."""
-    t45 = math.atan2(b, li)
-    yt, zt = li * math.cos(t45), zs + b * math.sin(t45)
-    yb = yt - (zs + b - zt)
-    right = [(li * math.cos(t45 * i / n), zs + b * math.sin(t45 * i / n)) for i in range(n + 1)]
-    return right + [(yb, zs + b), (-yb, zs + b)] + [(-y, z) for y, z in reversed(right)], 2 * yb
+S45 = math.sqrt(.5)
 
 
-def superell(cy, cz, a, b, ex, t0, t1, n=48):
-    """Punkte auf einer Superellipse |y/a|^ex + |z/b|^ex = 1 von t0 bis t1 Grad."""
-    out = []
-    for i in range(n + 1):
-        t = math.radians(t0 + (t1 - t0) * i / n)
-        c, s = math.cos(t), math.sin(t)
-        out.append((cy + a * math.copysign(abs(c) ** (2 / ex), c), cz + b * math.copysign(abs(s) ** (2 / ex), s)))
-    return out
+def lid_chain(lo, z0, top, f2, n=12):
+    """Außen-/Innenkontur Deckel oben (rechts -> links): senkrecht bei y=lo bis z0, Kreisbogen bis zur 45°-Tangente,
+    45°-Fase bis zur flachen Bahn (Halbbreite f2) auf Höhe top, gespiegelt zurück. Kopfüber gedruckt (Bahn aufs Bett)
+    hängt nichts mehr als 45° über. Bogenradius ergibt sich aus Höhe und Breite (0 = reine Fase)."""
+    hz, vt = lo - f2, top - z0
+    r = max(0.0, (vt - hz) / (2 * S45 - 1))
+    cy = lo - r
+    arc = [(cy + r * math.cos(math.radians(45 * i / n)), z0 + r * math.sin(math.radians(45 * i / n)))
+           for i in range(n + 1)]
+    right = arc + [(f2, top)]
+    return right + [(-y, z) for y, z in reversed(right)], r
 
 
-def dome_height(inner, lo, zs, t, ex, b0):
-    """Kleinste Halbachse b der äußeren Superellipse, bei der die Deckelschale überall >= t dick ist."""
-    def dense(pts, step=.05):
-        out = []
-        for a, b in zip(pts, pts[1:]):
-            k = max(2, int(math.dist(a, b) / step))
-            out += [(a[0] + (b[0] - a[0]) * i / k, a[1] + (b[1] - a[1]) * i / k) for i in range(k)]
-        return out + [pts[-1]]
-    pin = dense(inner)
-    b = b0
-    while True:
-        po = superell(0, zs, lo, b, ex, 0, 180, 400)
-        if min(math.dist(p, q) for p in pin[::4] for q in po) >= t - 1e-3:
-            return b
-        b += .05
+def inside(pt, poly):
+    """Punkt im Polygon (Strahlverfahren)."""
+    x, y = pt
+    c = False
+    for (x1, y1), (x2, y2) in zip(poly, poly[1:] + poly[:1]):
+        if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+            c = not c
+    return c
 
 
 def box(x0, x1, y0, y1, z0, z1):
