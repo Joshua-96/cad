@@ -6,7 +6,7 @@ Die Stützen sitzen in den Plattenecken, ihre zwei Außenflächen bündig mit de
 
 Verbindungen (nur gekaufte Beschläge, keine Fasen/Rundungen am Druckteil):
   - Stütze 200 <-> Platte 2: eine Senkkopf-Holzschraube 4 x 40 von oben mittig (Loch Ø3.5 x 28 in der Stütze)
-  - Stütze 100 / 200 <-> Platte 1: je ein Stuhlwinkel GAH ALBERTS GP-50 auf beiden Innenflächen
+  - Stütze 100 / 200 <-> Platte 1: je ein Stuhlwinkel NUTKIT 25 x 25 x 15 auf beiden Innenflächen
     (unten 5 mm Richtung Außenfläche, oben 5 mm nach innen versetzt, damit sich die 4 x 12-Schrauben
     in der 15-mm-Platte nicht treffen)
   - Außenflächen: Flachverbinder 100 x 15 über Stütze 100 -> Plattenkante -> Stütze 200
@@ -59,23 +59,25 @@ caster_len = 84.18              # Bauteillänge mit Bremse
 caster_screw_l = 15.0           # Holzschraube 4 x 15 (Flachkopf, Länge unter Kopf)
 caster_pilot_depth = 15.0       # 15 - 2 Platte = 13 in der Stütze + 2 Reserve
 
-# Stuhlwinkel GAH ALBERTS GP-50
-angle_leg, angle_w, angle_t = 25.0, 14.0, 1.5
-angle_holes = (8.0, 18.0)       # ANNAHME: Lochmitten ab Außenkante des Winkels - bitte nachmessen
-angle_hole_d, angle_cs_d = 4.5, 8.5     # beidseitig versenkt
+# Stuhlwinkel NUTKIT 25 x 25 x 15 x 1.5 (Amazon B0G5YHW2B4), 2 Löcher Ø5 je Schenkel, Sicke im Knick
+angle_leg, angle_w, angle_t = 25.0, 15.0, 1.5
+angle_holes = (8.0, 18.5)       # aus Produktfoto ausgemessen (±1): Lochmitten ab Außenkante des Winkels
+angle_hole_d, angle_cs_d = 5.0, 8.0     # versenkt
 angle_shift = 5.0               # unten Flächenmitte - 5, oben + 5 (Plattenschrauben dürfen sich nicht treffen)
 
-# Flachverbinder GAH ALBERTS 100 x 15, schwarz
-flat_len, flat_w, flat_t = 100.0, 15.0, 1.75
-flat_holes = (10.0, 35.0, 65.0, 90.0)   # ANNAHME: Lochmitten ab einem Ende - bitte nachmessen
-flat_hole_d, flat_cs_d = 4.5, 8.5       # ANNAHME: versenkt auf der Außenseite
+# Flachverbinder DIOS24 100 x 15 x 2 (Amazon B0B869SZV1), 4 Löcher Ø4 beidseitig versenkt, versetzt
+flat_len, flat_w, flat_t = 100.0, 15.0, 2.0
+flat_holes = (12.0, 35.0, 65.0, 88.0)   # aus Produktfoto ausgemessen (±1): Lochmitten ab einem Ende
+flat_stagger = 1.5                      # Löcher abwechselnd ± quer zur Mitte (Zickzack laut Herstellerskizze, ±1)
+flat_hole_d, flat_cs_d = 4.0, 7.5
 
 # Holzschrauben (Senkkopf 90°)
 screw_d, screw_head_d = 4.0, 8.0
-screw_post_l = 16.0             # Winkel/Flachverbinder -> Stütze
-screw_board_l = 12.0            # Winkel -> Platte 1
+post_screw_d, post_screw_head_d = 3.5, 7.0
+screw_post_l = 14.0             # Winkel/Flachverbinder -> Stütze: 3.5 x 14 Senkkopf (liegen den Winkeln bei)
+screw_board_l = 12.0            # Winkel -> Platte 1: 4 x 12 Flachkopf (PDKKFF)
 screw_top_l = 40.0              # Platte 2 -> Stütze 200
-pilot_d, pilot_depth = 3.2, 17.0        # Vorbohrung in der Stütze für 4-mm-Holzschrauben
+pilot_d, pilot_depth = 2.8, 15.0        # Vorbohrung in der Stütze für 3.5-mm-Holzschrauben
 top_hole_d, top_hole_depth = 3.5, 28.0  # 40 - 15 = 25 in der Stütze + 3 Reserve
 
 min_wall = 3.0                  # Mindestmaterial zwischen Bohrungen / zur Außenfläche / über Schraubenspitze
@@ -113,10 +115,10 @@ def box(x0, x1, y0, y1, z0, z1):
     return Pos(min(x0, x1), min(y0, y1), min(z0, z1)) * Box(abs(x1 - x0), abs(y1 - y0), abs(z1 - z0), align=MIN3)
 
 
-def wood_screw(length, kind="senk"):
-    """Holzschraube Ø4, Achse -Z. senk: Kopf oben bündig bei z=0, Länge inkl. Kopf.
+def wood_screw(length, kind="senk", d=screw_d, hd=screw_head_d):
+    """Holzschraube, Achse -Z. senk: Kopf oben bündig bei z=0, Länge inkl. Kopf.
     flach: Kopfauflage bei z=0, Kopf darüber, Länge unter Kopf."""
-    r, hr, tip = screw_d / 2, screw_head_d / 2, 2.5
+    r, hr, tip = d / 2, hd / 2, 2.5
     if kind == "senk":
         hh = hr - r
         head = Cone(r, hr, hh, align=CCMAX)
@@ -173,6 +175,11 @@ def flat_hole_z():
     return [zc - flat_len / 2 + f for f in flat_holes]
 
 
+def flat_hole_pts():
+    """(z global, y-Versatz) je Flachverbinder-Loch, Zickzack ±flat_stagger."""
+    return [(z, flat_stagger * (1 if i % 2 == 0 else -1)) for i, z in enumerate(flat_hole_z())]
+
+
 # --- Stützen ------------------------------------------------------------
 def post_drills(which):
     """Bohrungen einer Stütze in lokalen Koordinaten: Liste (Name, Punkt, Richtung, Ø, Tiefe)."""
@@ -186,10 +193,10 @@ def post_drills(which):
         else:
             half.append(("Winkel", (sq, C + angle_shift, a), (-1, 0, 0), pilot_d, pilot_depth))
     # Flachverbinder auf der Außenfläche x = 0
-    for zg in flat_hole_z():
+    for zg, dy in flat_hole_pts():
         zl = zg - z0
         if 0 < zl < h:
-            half.append(("Flachverbinder", (0, C, zl), (1, 0, 0), pilot_d, pilot_depth))
+            half.append(("Flachverbinder", (0, C + dy, zl), (1, 0, 0), pilot_d, pilot_depth))
     drills = half + [(n, rot_pt(p), rot_dir(d), dia, dep) for n, p, d, dia, dep in half]
     if which == "unten":
         px, py = caster_pattern
@@ -217,7 +224,7 @@ post_up, drills_up, cutters_up = make_post("oben")
 # --- Beschläge (Mock), alles in globalen Koordinaten der Ecke 0 ----------
 def make_angle(yc, z_plate, up):
     """Stuhlwinkel an der Innenfläche x = 50, Außenecke an der Kante Stütze/Platte.
-    Gibt Teil, Schrauben 4x16 (Stütze), Schrauben 4x12 (Platte) und Lochachsen zurück."""
+    Gibt Teil, Schrauben 3.5x14 (Stütze), Schrauben 4x12 (Platte) und Lochachsen zurück."""
     s = 1 if up else -1
     w2 = angle_w / 2
     part = box(sq, sq + angle_t, yc - w2, yc + w2, z_plate, z_plate + s * angle_leg)
@@ -226,8 +233,8 @@ def make_angle(yc, z_plate, up):
     holes_board = [((sq + a, yc, z_plate + s * angle_t), (0, 0, -s)) for a in angle_holes]
     for p, d in holes_post + holes_board:
         part -= place(cs_cutter(angle_hole_d, angle_cs_d, angle_t, both=True), p, d)
-    scr_post = [place(wood_screw(screw_post_l), p, d) for p, d in holes_post]
-    scr_board = [place(wood_screw(screw_board_l), p, d) for p, d in holes_board]
+    scr_post = [place(wood_screw(screw_post_l, d=post_screw_d, hd=post_screw_head_d), p, d) for p, d in holes_post]
+    scr_board = [place(wood_screw(screw_board_l, "flach"), p, d) for p, d in holes_board]
     return part, scr_post, scr_board, holes_post, holes_board
 
 
@@ -235,10 +242,10 @@ def make_flat():
     """Flachverbinder auf der Außenfläche x = 0, mittig (y = 25), symmetrisch zur Plattenmitte."""
     zc = z_b1 + board_t / 2
     part = box(-flat_t, 0, C - flat_w / 2, C + flat_w / 2, zc - flat_len / 2, zc + flat_len / 2)
-    holes = [((-flat_t, C, z), (1, 0, 0)) for z in flat_hole_z()]
+    holes = [((-flat_t, C + dy, z), (1, 0, 0)) for z, dy in flat_hole_pts()]
     for p, d in holes:
         part -= place(cs_cutter(flat_hole_d, flat_cs_d, flat_t), p, d)
-    return part, [place(wood_screw(screw_post_l), p, d) for p, d in holes], holes
+    return part, [place(wood_screw(screw_post_l, d=post_screw_d, hd=post_screw_head_d), p, d) for p, d in holes], holes
 
 
 def make_caster():
@@ -297,7 +304,7 @@ def corner_kit():
     scr16 = both_halves(sp_lo + sp_up + sf)
     scr12 = both_halves(sb_lo + sb_up)
     scr40 = [place(wood_screw(screw_top_l), (C, C, z_top), (0, 0, -1))]
-    kit["Schrauben 4x16"] = (Compound(scr16), COL["schraube"], 1.0)
+    kit["Schrauben 3.5x14"] = (Compound(scr16), COL["schraube"], 1.0)
     kit["Schrauben 4x12"] = (Compound(scr12), COL["schraube"], 1.0)
     kit["Schraube 4x40"] = (Compound(scr40), COL["schraube"], 1.0)
     kit["Schrauben 4x15"] = (Compound(scr_caster), COL["schraube"], 1.0)
@@ -355,8 +362,8 @@ for which, drills, cutters, h in (("100", drills_low, cutters_low, h_low), ("200
     check(wmin >= min_wall, f"Stütze {which}: kleinste Wand Bohrung -> Außenfläche {wmin:.1f}")
 
 print("Schraubtiefen:")
-for text, pen, depth in (("Winkel 4x16 in Stütze", screw_post_l - angle_t, pilot_depth),
-                         ("Flachverbinder 4x16 in Stütze", screw_post_l - flat_t, pilot_depth),
+for text, pen, depth in (("Winkel 3.5x14 in Stütze", screw_post_l - angle_t, pilot_depth),
+                         ("Flachverbinder 3.5x14 in Stütze", screw_post_l - flat_t, pilot_depth),
                          ("Rolle 4x15 in Stütze", caster_screw_l - caster_plate[2], caster_pilot_depth),
                          ("Platte 2 -> Stütze 4x40", screw_top_l - board_t, top_hole_depth)):
     check(pen + reserve <= depth + 1e-9, f"{text}: {pen:.2f} drin, Bohrung {depth:.1f} (Reserve {depth - pen:.2f})")
@@ -433,8 +440,8 @@ print(f"        {load_kg:.0f} kg Einzellast Mitte: {d_point:.1f} mm, Eigengewich
 print(f"        mit 6 Stützen (Feld {L6:.0f} mm, Last in Feldmitte): {d_point6:.1f} mm")
 
 n16, n12, n15 = 4 * chk["n16"], 4 * chk["n12"], 4 * chk["n15"]
-print(f"Stückliste: 4x Stütze 100, 4x Stütze 200, 2 Platten, 4 Rollen, 16 Stuhlwinkel GP-50, "
-      f"8 Flachverbinder 100x15, {n16}x 4x16 Senk, {n12}x 4x12 Senk, 4x 4x40 Senk, {n15}x 4x15 Flachkopf")
+print(f"Stückliste: 4x Stütze 100, 4x Stütze 200, 2 Platten, 4 Rollen, 16 Stuhlwinkel NUTKIT 25x25, "
+      f"8 Flachverbinder 100x15, {n16}x 3.5x14 Senk, {n12}x 4x12 Flachkopf, 4x 4x40 Senk, {n15}x 4x15 Flachkopf")
 
 # --- Ausgabe ------------------------------------------------------------
 os.makedirs(EXPORTS, exist_ok=True)
